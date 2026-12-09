@@ -1,0 +1,47 @@
+% The free-form-flow stages: direct branch (F1, F2) and residual branch (F3, F4, F4 + 3D decoder). TikZ, \input from fff.tex.
+\begin{tikzpicture}[font=\footnotesize,
+  stage/.style={draw, rounded corners=2pt, fill=#1, align=center, minimum height=25mm, text width=33mm, inner sep=2pt, font=\scriptsize},
+  stage/.default=blue!6,
+  data/.style={draw, fill=gray!8, align=center, inner sep=3pt, rounded corners=1pt},
+  init/.style={-{Latex[length=2mm]}, thick, dashed, black!60},
+  use/.style={-{Latex[length=2mm]}, thick, blue!60!black},
+  lbl/.style={font=\scriptsize, align=center, text=black!70}]
+
+  \node[data, text width=150mm] at (61.5mm, 24mm) {\textbf{All stages}: the 4614 training maps of the diffusion pipeline;
+     $\tilde{\mathbf{y}}$: $64\times64$ pixels $\times$ 38 bands; $\tilde{\mathbf{x}}$: 64 cells $\times$ ($\log_{10}n$, $T$) per sightline;
+     loss on whole patches ($32^2$--$64^2$ sightlines) except F1; model selection by the validation energy score};
+
+  % ---- branch labels ----
+  \node[lbl, rotate=90] at (-24mm,0) {\textbf{direct flows}\\ model the cube $\tilde{\mathbf{x}}$};
+  \node[lbl, rotate=90] at (-24mm,-36mm) {\textbf{residual flows}\\ model $\mathbf{r}$ around $\boldsymbol{\mu}$};
+
+  % ---- direct branch ----
+  \node[lbl, text width=33mm] at (0,0) {analogue of the\\ direct diffusion model (I)};
+  \node[stage] (f1) at (41mm,0) {\textbf{F1: per sightline}\\[1pt] target $\tilde{\mathbf{x}}$ (128)\\ condition $\tilde{\mathbf{y}}$ (38)\\
+        MLP blocks only\\[1pt] init: random\\ loss: FFF\\ 60 ep., single sightlines};
+  \node[stage=blue!12] (f2) at (82mm,0) {\textbf{F2: spatial}\\[1pt] target $\tilde{\mathbf{x}}$, condition $\tilde{\mathbf{y}}$\\
+        $+$ 2D spatial layers\\ $+$ whole-map context\\[1pt] init: F1 (+ zero-init layers)\\ loss: FFF\\ 60 ep., patches};
+  \node[stage=gray!10] (r1) at (123mm,0) {\textbf{result}\\[1pt] posterior mean RMSE\\ $+92\%$ vs residual diffusion\\[1pt]
+        selected F2 checkpoint\\ = epoch 0 ($\approx$ F1)};
+  \draw[init] (f1) -- node[above, lbl] {init.} (f2);
+  \draw[-{Latex[length=2mm]}, thick, black!40] (f2) -- (r1);
+
+  % ---- residual branch ----
+  \node[stage=orange!8] (s2) at (0,-36mm) {\textbf{stage-2 regression}\\ (diffusion pipeline)\\[1pt] mean cube $\boldsymbol{\mu}(\tilde{\mathbf{y}})$\\
+        MLP + 2D spatial +\\ context + 3D block\\[1pt] MSE loss, \textbf{frozen}};
+  \node[stage=green!8] (f3) at (41mm,-36mm) {\textbf{F3: residual flow}\\[1pt] target $\mathbf{r}=(\tilde{\mathbf{x}}-\boldsymbol{\mu})/\mathbf{r}_\mathrm{std}$\\
+        condition $[\tilde{\mathbf{y}},\boldsymbol{\mu}]$\\[1pt] init: stage-2 network in\\ encoder and decoder,\\ zero output $\Rightarrow$ identity\\ loss: FFF};
+  \node[stage=red!7] (f4) at (82mm,-36mm) {\textbf{F4: fine-tune}\\[1pt] same network\\[1pt] init: F3\\ loss: FFF\\ $+$ energy score (4 draws)\\
+        $+$ energy score of\\ line-of-sight totals};
+  \node[stage=violet!8] (d3) at (123mm,-36mm) {\textbf{F4 + 3D decoder}\\[1pt] $+$ zero-init 3D depth\\ block at the end of\\
+        the \emph{decoder} only\\[1pt] init: F4\\ loss: as F4};
+  \draw[init] (s2) -- node[above, lbl] {weights} (f3);
+  \draw[init] (f3) -- node[above, lbl] {init.} (f4);
+  \draw[init] (f4) -- node[above, lbl] {init.} (d3);
+
+  % ---- frozen mean ----
+  \draw[use] (s2.south) -- ++(0,-6mm) -- ++(123mm,0) coordinate (e);
+  \foreach \s in {f3, f4, d3} \draw[use] (\s.south |- e) -- (\s.south);
+  \node[lbl] at (61.5mm,-58.5mm) {frozen $\boldsymbol{\mu}(\tilde{\mathbf{y}})$: part of the condition and the offset of every draw,
+        $\mathbf{x}=\boldsymbol{\mu}+\mathbf{r}_\mathrm{std}\odot\mathbf{r}$};
+\end{tikzpicture}

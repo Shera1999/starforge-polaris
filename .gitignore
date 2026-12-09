@@ -17,3 +17,6 @@
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+
+# Branch ml-models: code, configs and thesis documentation of the ML models (snapshot of the local
+# Diffusion_3D_new and FreeFormFlows working trees; their outputs, checkpoints and data selections stay local).

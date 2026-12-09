@@ -1,0 +1,65 @@
+% One training step of the free-form flow (fff_loss.py): how the loss and its gradient are computed. TikZ, \input from fff.tex.
+\begin{tikzpicture}[font=\scriptsize,
+  box/.style={draw, rounded corners=1.5pt, fill=#1, align=center, text width=28mm, inner sep=2pt},
+  box/.default=white,
+  arr/.style={-{Latex[length=1.6mm]}, thick, black!55},
+  tan/.style={-{Latex[length=1.6mm]}, thick, orange!70!black, rounded corners=2pt},
+  grd/.style={-{Latex[length=1.6mm]}, thick, dashed, red!60!black},
+  lane/.style={font=\scriptsize\itshape, text=black!55, anchor=east, align=right}]
+
+  % ---- lane labels ----
+  \node[lane] at (-17mm,0) {forward\\ passes};
+  \node[lane] at (-17mm,-24mm) {Jacobian\\ products};
+  \node[lane] at (-17mm,-48mm) {terms};
+  \node[lane] at (-17mm,-70mm) {loss};
+  \node[lane] at (-17mm,-94mm) {sample terms\\ (F4 and later)};
+
+  % ---- row 1: encoder and decoder ----
+  \node[box=gray!8] (r) at (0,0) {residual patch $\mathbf{r}$\\ $D=H\,W\cdot128$ values};
+  \node[box=blue!8] (f) at (38mm,0) {\textbf{encoder} $f_\theta$\\ (graph kept)};
+  \node[box=gray!8] (z) at (76mm,0) {$\mathbf{z}=f_\theta(\mathbf{r};\mathbf{c})$};
+  \node[box=green!8] (g) at (114mm,0) {\textbf{decoder} $g_\phi$, forward-\\ mode with tangent $\mathbf{v}$};
+  \node[box=gray!8] (rh) at (152mm,0) {$\hat{\mathbf{r}}=g_\phi(\mathbf{z};\mathbf{c})$};
+  \foreach \a/\b in {r/f, f/z, z/g, g/rh} \draw[arr] (\a) -- (\b);
+
+  % ---- row 2: probe and Jacobian-vector products ----
+  \node[box=orange!10] (v) at (0,-24mm) {probe $\mathbf{v}$: random direction,\\ $\Vert\mathbf{v}\Vert^2=D$\\ (one per patch)};
+  \node[box=blue!8] (vjp) at (38mm,-24mm) {$\mathbf{v}^\top J_f$: reverse mode\\ through the encoder,\\ differentiable in $\theta$};
+  \node[box=green!8] (jvp) at (114mm,-24mm) {$J_g\,\mathbf{v}$: comes out of the\\ same decoder pass;\\ \textbf{stop-gradient}};
+  \draw[arr] (v) -- (vjp);
+  \draw[tan] (v.south) |- (97mm,-36mm) -- node[pos=0.75, right, font=\scriptsize, text=orange!70!black] {tangent} (97mm,-7mm) -| ([xshift=-8mm]g.south);
+  \draw[arr] (f) -- (vjp);
+  \draw[arr] ([xshift=6mm]g.south) -- ([xshift=6mm]jvp.north);
+
+  % ---- row 3: surrogate and reconstruction ----
+  \node[box] (s) at (76mm,-48mm) {$s=\bigl\langle\mathbf{v}^\top J_f,\;\mathrm{sg}(J_g\mathbf{v})\bigr\rangle$};
+  \node[box] (rec) at (152mm,-48mm) {reconstruction\\ $\frac1D\Vert\mathbf{r}-\hat{\mathbf{r}}\Vert^2$};
+  \draw[arr] (vjp.south) -- (s.north west);
+  \draw[arr] ([xshift=6mm]jvp.south) -- (s.north east);
+  \draw[arr] (rh) -- (rec);
+
+  % ---- row 4: losses ----
+  \node[box] (nll) at (76mm,-70mm) {NLL surrogate\\ $\frac1D\bigl(\tfrac12\Vert\mathbf{z}\Vert^2-s\bigr)$};
+  \node[box=red!7] (L) at (152mm,-70mm) {$\mathcal{L}=\mathrm{NLL}+\beta\cdot\mathrm{rec}$\\ $[+\lambda_\mathrm{ES}\mathrm{ES}+\lambda_\mathrm{tot}\mathrm{ES}_\mathrm{tot}]$\\ backprop, Adam, EMA};
+  \draw[arr] (s) -- (nll);
+  \draw[arr] (z.south east) -- (93mm,-12mm) -- (93mm,-60mm) -- (nll.north east);
+  \draw[arr] (nll) -- (L);
+  \draw[arr] (rec) -- (L);
+
+  % ---- row 5: energy scores on fresh samples ----
+  \node[box=gray!8] (zp) at (0,-94mm) {fresh noise\\ $\mathbf{z}'^{(1..4)}\sim\mathcal{N}(0,\mathbf{I})$};
+  \node[box=green!8] (g2) at (38mm,-94mm) {decoder $g_\phi$\\ (same weights)};
+  \node[box=gray!8] (xs) at (76mm,-94mm) {4 samples\\ $\mathbf{x}=\boldsymbol{\mu}+\mathbf{r}_\mathrm{std}\odot g_\phi(\mathbf{z}')$};
+  \node[box] (es) at (114mm,-94mm) {energy score per\\ sightline $+$ energy\\ score of LOS totals};
+  \foreach \a/\b in {zp/g2, g2/xs, xs/es} \draw[arr] (\a) -- (\b);
+  \draw[arr] (es.east) -| (L.south);
+
+  % ---- legend ----
+  \node[align=left, anchor=north west, font=\scriptsize] at (-30mm,-106mm) {%
+    \tikz\draw[arr] (0,0) -- (5mm,0); data flow \quad
+    \tikz\draw[tan] (0,0) -- (5mm,0); forward-mode tangent (Jacobian--vector product, no extra pass) \quad
+    $\mathrm{sg}$: stop-gradient.\quad Why it works: $\partial s/\partial\theta=\mathbf{v}^\top(\partial_\theta J_f)\,J_g\mathbf{v}$, whose average
+    over $\mathbf{v}$ is $\mathrm{tr}(J_g\,\partial_\theta J_f)$,\\
+    which equals $\partial_\theta\log|\det J_f|$ when $g_\phi=f_\theta^{-1}$; the reconstruction term keeps $g_\phi$ close to that inverse.
+    The determinant itself is never computed.};
+\end{tikzpicture}

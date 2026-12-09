@@ -1,0 +1,767 @@
+% =====================================================================================================
+% Thesis section: free-form flows for the reconstruction of 3D dust (density, temperature) and magnetic-field
+% cubes from multi-band maps (code: STARFORGE/FreeFormFlows/fff3d, built on STARFORGE/Diffusion_3D_new).
+% Include with \input{fff}. Required packages in the preamble (see main.tex):
+%   amsmath, amssymb, bm, booktabs, graphicx, tikz (positioning, arrows.meta, fit, calc), natbib, hyperref
+% References are in fff.bib. Figures: figures/*.pdf (make_figures.py) and figures/arch_fff.tex (TikZ).
+% Every number is taken from the training logs, checkpoints and evaluation summaries listed in
+% Sect. "Reproducibility"; dates are UTC (2 -- 7 Dec 2026).
+% =====================================================================================================
+
+% If this file is used together with the diffusion-model section (Diffusion_3D_new/docs/thesis/training.tex),
+% redefine these macros as "Section~\ref{sec:model}" and "Section~\ref{sec:model:metrics}" etc.
+\providecommand{\diffref}{the diffusion-model section of this thesis}
+\providecommand{\diffmetricsref}{the evaluation protocol of the diffusion-model section}
+\providecommand{\datasetref}{the dataset section of this thesis}
+\providecommand{\vx}{\mathbf{x}}
+\providecommand{\vy}{\mathbf{y}}
+\providecommand{\vr}{\mathbf{r}}
+\providecommand{\vz}{\mathbf{z}}
+\providecommand{\vc}{\mathbf{c}}
+\providecommand{\vmu}{\boldsymbol{\mu}}
+\providecommand{\tx}{\tilde{\mathbf{x}}}
+\providecommand{\ty}{\tilde{\mathbf{y}}}
+
+\section{Free-form flows as an alternative to residual diffusion}
+\label{sec:fff}
+
+This section asks whether a \emph{free-form flow} \citep[FFF;][]{Draxler2024}, a normalizing flow whose two networks
+need not be invertible by construction, can replace the diffusion model of \diffref{} in the same task: inferring,
+from a $64\times64$-pixel map in 38 bands, the $64\times64\times64$ cubes of dust density and dust temperature (and,
+in a second application, of the magnetic-field orientation, inclination and strength) together with an honest
+uncertainty. The motivation is cost and calibration. A diffusion model needs 63 network evaluations per posterior
+draw and its samples were found to be overconfident; a flow draws a sample with a single network call and is trained
+by maximum likelihood, which, unlike the denoising loss, directly rewards a posterior of the right width.
+
+The flows reuse everything of the diffusion pipeline that does not concern the generative model itself: the data,
+the scalers, the 16 comparison validation maps (val16), the frozen stage-2 regression mean $\vmu(\ty)$, the network
+architecture, and the evaluation code and metrics. The comparisons of this section are therefore like-for-like: the
+same maps, the same pixels, the same number of draws, the same metrics, and only the generator of the residual differs.
+
+The main findings, all on validation maps (the test maps were not used):
+\begin{enumerate}
+  \item As for diffusion, a \emph{direct} flow of the cube is far less accurate than a model of the residual around
+        the regression mean ($+92\%$ RMSE). All residual flows have the posterior-mean accuracy of residual diffusion
+        (within $\pm1\%$), because both posterior means are essentially $\vmu$.
+  \item Residual flows are better calibrated than residual diffusion (68\% coverage 0.61--0.64 in density and
+        0.65--0.67 in temperature, vs 0.60 and 0.51), and the variant with a 3D block in the decoder has a
+        calibration error of only 0.02 and the best line-of-sight totals of all models. Drawing 16 maps $\times$
+        128 samples takes under 3\,min instead of about 1.5\,h.
+  \item The single draws of every flow are, however, spatially incoherent: their small-scale power is four times
+        too high (texture error $\approx0.6$ vs 0.16 for diffusion). Lowering the sampling temperature smooths them
+        only at the cost of the calibration.
+  \item The same holds for the magnetic field: identical point-estimate accuracy, better coverage than diffusion,
+        speckled single draws.
+  \item Validation energy scores improve by at most 1.3\% over the initialisation, which is itself a Gaussian around
+        $\vmu$; several of the evaluated checkpoints are therefore very early epochs (Sect.~\ref{sec:fff:selection}),
+        and part of the flows' calibration advantage is that of this Gaussian.
+\end{enumerate}
+
+Section~\ref{sec:fff:method} introduces free-form flows, Sect.~\ref{sec:fff:model} the models, Sect.~\ref{sec:fff:train}
+their training, Sect.~\ref{sec:fff:eval} the evaluation, Sects.~\ref{sec:fff:results} and~\ref{sec:fff:bfield} the
+results for dust and for the magnetic field, and Sect.~\ref{sec:fff:discussion} the limitations.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Method}
+\label{sec:fff:method}
+
+\subsubsection{Normalizing flows}
+
+A conditional normalizing flow \citep{Rezende2015,Dinh2017,Papamakarios2021} models $p(\vx\mid\vc)$ through an
+invertible map $f(\cdot;\vc)$ from data to a latent space with a simple distribution, $\vz=f(\vx;\vc)\sim\mathcal{N}(0,\mathbf{I})$.
+By the change of variables,
+\begin{equation}
+  -\log p(\vx\mid\vc) = \tfrac12\Vert f(\vx;\vc)\Vert^2 - \log\bigl|\det J_f(\vx;\vc)\bigr| + \tfrac{D}{2}\log 2\pi ,
+  \label{eq:fff:nll}
+\end{equation}
+with $J_f=\partial f/\partial\vx$ and $D$ the dimension. Training minimises this negative log-likelihood (NLL), a
+strictly proper scoring rule; sampling applies the inverse, $\vx=f^{-1}(\vz;\vc)$, once per draw. Classical flows
+\citep[e.g. the conditional invertible networks of][]{Ardizzone2019} obtain a tractable determinant by restricting
+the architecture to invertible layers with triangular Jacobians, which excludes the convolutional, FiLM-conditioned
+and whole-map layers of the diffusion network.
+
+\subsubsection{Free-form flows}
+\label{sec:fff:fff}
+
+Free-form flows \citep{Draxler2024,Sorrenson2024} drop this restriction. An arbitrary encoder $f_\theta$ and
+decoder $g_\phi$ are trained jointly; $g_\phi$ is made an approximate inverse of $f_\theta$ by a reconstruction
+loss, and the gradient of the log-determinant, which is all that training needs, is estimated without ever
+computing the determinant. Using $\nabla_\theta\log|\det J_f|=\mathrm{tr}(J_f^{-1}\nabla_\theta J_f)$, replacing
+$J_f^{-1}$ by the decoder Jacobian $J_g$ (exact if $g=f^{-1}$), and estimating the trace with a random probe
+$\mathbf{v}$, $\mathbb{E}[\mathbf{v}\mathbf{v}^\top]=\mathbf{I}$ \citep{Hutchinson1989}, gives the surrogate loss
+\begin{equation}
+  \mathcal{L}_\mathrm{NLL} = \frac1D\Bigl[\tfrac12\Vert\vz\Vert^2 - \mathbf{v}^\top J_f(\vx)\;\mathrm{sg}\bigl(J_g(\vz)\,\mathbf{v}\bigr)\Bigr],
+  \qquad \vz=f_\theta(\vx;\vc),
+  \label{eq:fff:surrogate}
+\end{equation}
+whose gradient with respect to $\theta$ is, in expectation, that of the NLL (\ref{eq:fff:nll}) divided by $D$
+($\mathrm{sg}$: stop-gradient). The full loss is
+\begin{equation}
+  \mathcal{L}_\mathrm{FFF} = \mathcal{L}_\mathrm{NLL} + \beta\,\frac1D\bigl\Vert\vx-g_\phi(f_\theta(\vx;\vc);\vc)\bigr\Vert^2 .
+  \label{eq:fff:loss}
+\end{equation}
+Each training step needs one encoder pass, one decoder pass with a forward-mode Jacobian--vector product
+($J_g\mathbf{v}$) and one vector--Jacobian product through the encoder ($\mathbf{v}^\top J_f$). Only the decoder is
+needed to sample: $\vx=g_\phi(\vz;\vc)$, $\vz\sim\mathcal{N}(0,\mathbf{I})$, one network call per draw.
+
+\paragraph{Implementation.} One training example is a whole patch of $H\times W$ sightlines with all their target
+values, so $D=H\cdot W\cdot d_x$ (up to $64\cdot64\cdot128\approx5\times10^5$). One probe $\mathbf{v}$ is drawn per patch
+and rescaled to $\Vert\mathbf{v}\Vert^2=D$ (a uniform direction on the sphere, which has the required covariance and a
+lower variance than a Gaussian probe). The products $J_g\mathbf{v}$ and $\mathbf{v}^\top J_f$ are computed with
+PyTorch's forward-mode and reverse-mode automatic differentiation; the reverse-mode product is kept in the graph
+(\texttt{create\_graph}) so that the surrogate can be differentiated with respect to $\theta$. Figure~\ref{fig:fff:step}
+shows one training step.
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/arch_fff_step}}
+  \caption{One training step of a residual free-form flow (\texttt{fff\_loss.py}). The decoder pass carries the probe
+  $\mathbf{v}$ as a forward-mode tangent and returns $J_g\mathbf{v}$ along with $\hat{\mathbf{r}}$; the encoder's
+  vector--Jacobian product is computed by reverse mode and kept differentiable. The two are combined in the
+  surrogate $s$, whose gradient estimates that of $\log|\det J_f|$. The energy-score row is active only from F4 on.}
+  \label{fig:fff:step}
+\end{figure}
+
+
+\paragraph{The picture for this problem.} Figure~\ref{fig:fff:concept} summarises what the two networks do here. For
+one observed map, the residual cubes consistent with it form a complicated, correlated distribution
+$p(\vr\mid\ty,\vmu)$. The encoder learns to map every real residual to a point of a plain Gaussian of the same
+dimension (there is no bottleneck: one latent number per cell and quantity), and the decoder learns the inverse.
+After training, Gaussian noise pushed through the decoder lands on new residuals from $p(\vr\mid\ty,\vmu)$, and
+adding $\vmu$ gives posterior draws of the cube. The condition $[\ty,\vmu]$ enters both networks, so every map
+has its own posterior.
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/arch_fff_concept}}
+  \caption{How a residual free-form flow represents the posterior of one observed map. The encoder (training only)
+  maps real residuals to Gaussian noise; the decoder maps noise back to residuals and is the only network used to
+  draw samples. The shapes are schematic: both spaces have $64\times64\times128$ dimensions for a whole dust map.}
+  \label{fig:fff:concept}
+\end{figure}
+
+\subsubsection{Additional terms: energy scores and engression}
+
+The energy score (ES) of \diffref{} is a proper scoring rule evaluated on samples. For a flow a sample is one
+differentiable decoder call, so the ES can be added to the loss at little cost:
+\begin{equation}
+  \mathcal{L} = \mathcal{L}_\mathrm{FFF} + \lambda_\mathrm{ES}\,\mathrm{ES}\bigl(\{\vx^{(k)}\}_{k=1}^{m},\vx\bigr)
+    + \lambda_\mathrm{tot}\,\mathrm{ES}\bigl(\{\mathbf{t}(\vx^{(k)})\},\mathbf{t}(\vx)\bigr),
+  \qquad \vx^{(k)}=g_\phi(\vz^{(k)};\vc),
+  \label{eq:fff:es}
+\end{equation}
+with $m=4$ fresh samples per sightline. As in stage~4 of the diffusion model, the first ES is computed per sightline
+over its 128 values in model-scaled units and divided by $\sqrt{d}$, and the second one on the line-of-sight totals
+$\mathbf{t}$: the column $\log_{10}\sum_k10^{\log_{10}n_k}$ and the mass-weighted temperature for dust, and the
+line-of-sight mean of every quantity for the magnetic field, each divided by a fixed scale and multiplied by
+$\sqrt2$. Training the decoder alone with the energy score ($\mathcal{L}_\mathrm{FFF}$ switched off, encoder unused)
+is \emph{engression} \citep{Shen2024}; it is used here as an ablation that isolates what the flow terms contribute.
+
+\paragraph{Sampling temperature.} Drawing $\vz\sim\mathcal{N}(0,T^2\mathbf{I})$ with $T<1$ concentrates the samples on
+the high-density region of the model \citep{Kingma2018}; it was tested as a way to obtain smoother single draws.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Models}
+\label{sec:fff:model}
+
+\subsubsection{Target and condition}
+
+The data and scaling are those of \diffref{} and \datasetref{}. For dust, the target of a sightline is
+$\tx\in\mathbb{R}^{128}$ (standardised $\log_{10}$ density and temperature in 64 cells) and the observation
+$\ty\in\mathbb{R}^{38}$ (standardised $\log_{10}$ intensity in 38 bands). Two kinds of flow were trained
+(Fig.~\ref{fig:fff:pipeline}; training and sampling of a residual flow in Fig.~\ref{fig:fff:arch}):
+\begin{description}
+  \item[Direct flow] (F1, F2): a flow of $\tx$ itself conditioned on $\vc=\ty$, the analogue of the direct diffusion
+        model (I).
+  \item[Residual flow] (F3, F4 and variants): a flow of the residual $\vr=(\tx-\vmu(\ty))/\mathbf{r}_\mathrm{std}$
+        around the frozen stage-2 regression mean $\vmu$, conditioned on $\vc=[\ty,\vmu]$, the analogue of residual
+        diffusion (stages 3--4). $\mathbf{r}_\mathrm{std}$ is the per-dimension standard deviation of $\tx-\vmu$ on the
+        training maps; its mean is 0.397 in density and 0.173 in temperature (standardised units), i.e.\ the
+        regression leaves 40\% and 17\% of the variance to the generator.
+\end{description}
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/arch_fff_pipeline}}
+  \caption{The free-form-flow stages. Top: direct flows of the cube, the analogue of the direct diffusion model (I).
+  Bottom: residual flows around the frozen stage-2 mean of the diffusion pipeline, the analogue of residual
+  diffusion (stages 3--4). Dashed arrows: the weights of a stage initialise the next one. The magnetic-field flows
+  repeat the residual branch with the magnetic-field data and stage-2 mean.}
+  \label{fig:fff:pipeline}
+\end{figure}
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/arch_fff}}
+  \caption{Residual free-form flow. Top: training on a patch of the true cube; encoder and decoder are both residual
+  networks with the architecture of the stage-2 regression, conditioned (dashed) on the observations and the frozen
+  stage-2 mean. Bottom: posterior sampling uses only the decoder.}
+  \label{fig:fff:arch}
+\end{figure}
+
+\subsubsection{Networks}
+\label{sec:fff:nets}
+
+Encoder and decoder have the same architecture (Fig.~\ref{fig:fff:network}; building blocks in
+Fig.~\ref{fig:fff:blocks}), a residual map
+\begin{equation}
+  f_\theta(\mathbf{v};\vc) = \mathbf{v} + F_\theta(\mathbf{v};\vc),
+\end{equation}
+where $F_\theta$ is the network of the diffusion pipeline: an input projection to width 1024, eight residual
+blocks with feature-wise linear modulation by an embedding of $\vc$, three 2D spatial layers (dilated
+$3\times3$ convolutions over the map after blocks B2, B4 and B6 of B0--B7, dilations 1, 2, 4), a whole-map context
+block after B6, and a zero-initialised output projection. The noise-level input of the diffusion network is held at a
+constant, $c_\mathrm{noise}=\tfrac14\ln\sigma_r$ with the stage-2 value $\sigma_r$, so that weights taken from the
+regression network see the conditioning they were trained with. With the residual skip and the zero output layer,
+both maps are the identity at initialisation. Encoder and decoder together have $51.1$\,M parameters for dust
+($2\times25.6$\,M).
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/arch_fff_network}}
+  \caption{One map of the flow, read left to right in the top row and right to left in the bottom row. The encoder
+  and the decoder are two separate networks of this form. Colours show which stages contain a part; the condition
+  embedding modulates every residual block (FiLM). The identity skip from input to output makes every map the
+  identity while its output projection is zero.}
+  \label{fig:fff:network}
+\end{figure}
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/arch_fff_blocks}}
+  \caption{Inside the building blocks of Fig.~\ref{fig:fff:network}, as implemented in the diffusion pipeline's code.
+  (a) FiLM residual block, $\mathbf{h}'=\mathbf{h}+W_2[\mathrm{SiLU}(W_1\mathrm{LN}(\mathbf{h}))\odot(1+\boldsymbol\gamma)+\boldsymbol\beta]$;
+  $\mathbf{c}_\mathrm{emb}$ is the 256-dimensional embedding of the condition concatenated with that of the constant noise
+  level. (b) 2D spatial layer and (c) whole-map context: bottlenecks of 128 channels that couple neighbouring and
+  all sightlines. (d) 3D depth block ($n_q=2$ for dust, 4 for the magnetic field; GN: group normalisation). Dashed: zero-initialised
+  output layers, which make every block the identity when it is added. Blocks (a)--(c) appear in encoder and decoder,
+  block (d) only in the decoder of the last variant.}
+  \label{fig:fff:blocks}
+\end{figure}
+
+\paragraph{Initialisation.} The direct flow F1 starts from random weights (per-sightline layers only); F2 adds the
+zero-initialised spatial and whole-map layers to F1. The residual flows start from the stage-2 regression network
+for both maps: its weights are copied, the input columns for $\vmu$ in the condition embedding are set to zero and
+the output projection is zeroed. At initialisation the residual flow is therefore
+\begin{equation}
+  \vr = \vz \quad\Longrightarrow\quad \tx = \vmu(\ty) + \mathbf{r}_\mathrm{std}\odot\vz,\qquad \vz\sim\mathcal{N}(0,\mathbf{I}),
+  \label{eq:fff:init}
+\end{equation}
+an independent Gaussian around the regression mean with the training set's residual scale. This is a strong
+baseline, and every residual flow is measured against it (Sect.~\ref{sec:fff:selection}).
+
+\paragraph{3D block in the decoder.} In one variant the decoder ends in the three-dimensional depth block of the
+stage-2 regression (``Refine3D''; 32 channels, four residual blocks of dilated $3^3$ convolutions with dilations
+1, 2, 4, 8, a 16-dimensional embedding of the observations and a positional code of the depth), with a
+zero-initialised output convolution added to the decoder output. It lets a sampled cell depend on the cells in front
+of and behind it together with the neighbouring sightlines. It was added to the decoder only, because the encoder
+does not affect sampling and the block multiplies the cost of a training step by 3--4.
+
+\subsubsection{Magnetic-field version}
+\label{sec:fff:bmodel}
+
+The same code was applied to the magnetic-field data set of the diffusion pipeline. The target of a sightline has
+$4\times64=256$ values: per cell $\cos2\psi_B$ and $\sin2\psi_B$ (the plane-of-sky orientation $\psi_B$, encoded
+without the $180^\circ$ ambiguity), $\sin^2\gamma_B=B_\mathrm{pos}^2/|B|^2$ (the inclination, $\gamma_B$ the angle
+between $\mathbf{B}$ and the line of sight) and $\log_{10}|B|\,[\mu\mathrm{G}]$. The observation has
+$3\times38=114$ values: $\log_{10}I$, $Q/I$ and $U/I$ per band. The residual flows use the frozen stage-2 mean of
+the magnetic-field diffusion run; the condition is $[\ty,\vmu]$ with 370 values and the networks have 51.7\,M
+parameters. Two details differ from dust:
+\begin{itemize}
+  \item The random rotations and mirror images of training patches act on the spin-2 quantities: a $90^\circ$
+        rotation maps $(\cos2\psi,\sin2\psi)\to(-\cos2\psi,-\sin2\psi)$, a mirror image flips the sign of
+        $\sin2\psi$, and the same is applied to the Stokes ratios $Q/I$, $U/I$ and to the $\vmu$ inputs.
+  \item The totals term of Eq.~(\ref{eq:fff:es}) uses the line-of-sight mean of each of the four quantities, with the
+        scales $(0.025, 0.024, 0.016, 0.017)$ of the diffusion stage~4c.
+\end{itemize}
+The inputs include the polarisation of the mid-infrared bands, which is computed without scattering; the results
+are therefore an upper bound on what real data allow.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Training}
+\label{sec:fff:train}
+
+\subsubsection{Common settings}
+
+All models are trained with Adam ($\beta_1=0.9$, $\beta_2=0.999$, no weight decay), gradient clipping at norm 1, a
+cosine learning-rate schedule with linear warm-up, and an exponential moving average (EMA, decay 0.999) of the
+weights, which is used for validation and evaluation. Spatial models are trained on random square patches of
+$32$, $48$ or $64$ pixels (one size per step) with random rotations and mirror images; the per-sightline model F1 on
+independent sightlines. Newly added, zero-initialised layers get a higher learning rate than pretrained ones. The
+reconstruction weight is $\beta=100$ unless stated otherwise. Table~\ref{tab:fff:hyper} lists the runs.
+
+\paragraph{Model selection.} After every epoch the EMA model draws 8 samples of 8 whole validation maps from families
+not in val16, and the checkpoint with the lowest energy score of these samples (in model-scaled units) is saved
+as \texttt{model\_fff.pt}; the last epoch is saved as \texttt{model\_fff\_final.pt}. All evaluations of this section
+use \texttt{model\_fff.pt}; Table~\ref{tab:fff:hyper} gives its epoch.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Training runs. Sightlines per step: patch size$^2$ $\times$ number of patches. ``Selected'': epoch of the
+  checkpoint with the best validation energy score, which is the one evaluated (counted from 0). Times on one
+  NVIDIA GPU shared with one other job.}
+  \label{tab:fff:hyper}
+  \small
+  \setlength{\tabcolsep}{3.5pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llllrrrrr@{}}
+    \toprule
+    Run & Target & Init.\ from & Loss & Sightl./step & lr & Epochs$\times$steps & Selected & s/epoch \\
+    \midrule
+    \multicolumn{9}{@{}l}{\emph{Dust density and temperature}} \\
+    F1   & $\tx$, per sightline & random          & FFF                       & 4096  & $2\times10^{-4}$ & $60\times2048$ & 42 & 480 \\
+    F2   & $\tx$, spatial       & F1 (ep.\ 42)    & FFF                       & 8192  & $5\times10^{-5}$ & $60\times256$ & 0 & 65--140 \\
+    F3   & $\vr$                & stage-2 network & FFF                       & 16384 & $5\times10^{-5}$ & $10\times256^{a}$ & 4 & 310 \\
+    F4   & $\vr$                & F3 (epoch 9)    & FFF + ES + totals ES      & 8192  & $3\times10^{-5}$ & $24\times256$ & 5 & 260 \\
+    F4 + 3D decoder & $\vr$     & F4 (final)      & FFF + ES + totals ES      & 2048  & $3\times10^{-5}$ & $24\times256$ & 18 & 110--190 \\
+    $\beta=10$, $\beta=1000$ & $\vr$ & stage-2 network & FFF                 & 8192  & $5\times10^{-5}$ & $30\times256$ & 29, 4 & 140 \\
+    ES from start & $\vr$       & stage-2 network & FFF + ES + totals ES      & 8192  & $5\times10^{-5}$ & $60\times256$ & 0 & 260 \\
+    engression    & $\vr$       & stage-2 network & ES + totals ES            & 8192  & $5\times10^{-5}$ & $60\times256$ & 0 & 130 \\
+    \midrule
+    \multicolumn{9}{@{}l}{\emph{Magnetic field}} \\
+    F3   & $\vr$                & stage-2 network & FFF                       & 8192  & $5\times10^{-5}$ & $60\times256$ & 3 & 67 \\
+    F4   & $\vr$                & F3 (final)      & FFF + ES + totals ES      & 8192  & $3\times10^{-5}$ & $24\times256$ & 23 & 130 \\
+    F4 + 3D decoder & $\vr$     & F4 (final)      & FFF + ES + totals ES      & 2048  & $3\times10^{-5}$ & $24\times256$ & 23 & 79 \\
+    \bottomrule
+  \end{tabular}}
+  \par\smallskip\raggedright\footnotesize
+  $^{a}$ Planned for 60 epochs; stopped after 10 when the GPU was needed for the magnetic-field diffusion run, and
+  not restarted. Energy-score weights: $\lambda_\mathrm{ES}=1$, $\lambda_\mathrm{tot}=0.2$, $m=4$ samples, totals scales
+  0.03\,dex and 0.03\,K for dust. ES from start and engression: Sect.~\ref{sec:fff:ablations}.
+\end{table}
+
+\subsubsection{Training behaviour and checkpoint selection}
+\label{sec:fff:selection}
+
+Figure~\ref{fig:fff:training} shows the validation energy score and the RMSE of the 8-draw mean during training.
+Three observations matter for the interpretation of the results:
+\begin{itemize}
+  \item \textbf{The direct flow learns quickly and then stalls.} F1's validation ES falls from 0.675 to 0.436 within
+        about 15 epochs and barely changes afterwards. Adding the spatial layers (F2) never improves it: the ES rises
+        from the first epoch on, so the selected F2 checkpoint is epoch 0, i.e.\ practically F1 with nearly zero
+        spatial layers. ``Direct FFF (F2)'' in the results is therefore effectively the per-sightline flow F1.
+  \item \textbf{The residual flows hardly improve on their initialisation.} The initial Gaussian
+        (Eq.~\ref{eq:fff:init}) has a validation ES of 0.2359 (dust) and 0.3870 (magnetic field). Pure FFF training
+        lowers it to 0.2355 at best (F3, epoch 4) and then raises it; the energy-score fine-tuning (F4) does not get
+        below the selected F3 value either. The only run that improves steadily is $\beta=10$, which ends at 0.2329
+        ($-1.3\%$). For the magnetic field, F3 again peaks early (epoch 3), and F4 and the 3D decoder reach 0.3849 and
+        0.3837 ($-0.5\%$ and $-0.9\%$).
+  \item \textbf{Several evaluated models are close to the initial Gaussian.} The magnetic-field F3 (epoch 3) and the
+        ``ES from start'' and engression runs (both epoch 0) are, in their sampling behaviour, mostly
+        Eq.~(\ref{eq:fff:init}) with a few hundred EMA-averaged updates; the latter two give identical metrics for this
+        reason. Their final checkpoints were not evaluated.
+\end{itemize}
+The likelihood objective and the energy score thus pull in different directions on these data: the flows lower the
+training NLL steadily, but the samples do not become better as judged by a proper score on whole held-out maps.
+A likely reason is that the NLL is dominated by the high-dimensional, small-scale part of the residual (the
+$D\approx5\times10^5$ dimensions of a map are mostly fine structure), while the ES per sightline is dominated by the
+large-scale part, where the regression mean is already close to the information limit
+(Sect.~\ref{sec:fff:limit}).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/training_curves.pdf}
+  \caption{Validation energy score (top) and RMSE of the mean of 8 draws (bottom), both in model-scaled units, on 8
+  whole validation maps after every epoch, for consecutive runs (vertical lines: start of the next run, initialised
+  from the previous one). Left: direct flow (F1 per sightline, then F2 with spatial layers). Middle: residual flows
+  for dust. Right: residual flows for the magnetic field. The EMA decay of 0.999 delays changes by about 4 epochs.}
+  \label{fig:fff:training}
+\end{figure}
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Evaluation}
+\label{sec:fff:eval}
+
+Every flow is evaluated exactly like the diffusion models (\diffmetricsref{}): 128 draws of every val16 map, all
+$64\times64$ sightlines of a map drawn jointly with the same random seeds, posterior statistics at the same 160
+fixed pixels per map (2560 sightlines), and whole-map quantities from the posterior mean and the first draw. The
+metrics are the same: the RMSE of the posterior mean in physical units (dex for density, K for temperature), the
+change of the RMSE relative to residual diffusion with a 95\% bootstrap interval over maps and the number of maps on
+which a model is better, the 68\% coverage, the calibration error (mean $|\text{coverage}-p|$ over
+$p=0.05,\dots,0.95$), the median 68\% half-width, the widening factor $s$ that would bring the 68\% coverage to 0.68
+($s>1$: too narrow), the RMSE of the sample-median line-of-sight totals, and the texture error of one draw and of the
+posterior mean (mean $|\log_{10}$ ratio$|$ of the radially averaged 2D power spectra of a model layer and the true
+layer). The reference is the final residual diffusion model (stage~4c), evaluated on the same maps.
+
+Sampling 16 maps $\times$ 128 draws takes 2--4.5\,min per flow, including data loading, compared with about 1.5\,h for
+residual diffusion: a speed-up of 20--40 for the whole evaluation, with 63 times fewer network calls per draw.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Results: dust density and temperature}
+\label{sec:fff:results}
+
+\subsubsection{Main comparison}
+
+Table~\ref{tab:fff:val16} compares the flows with residual diffusion on val16.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Dust density (upper block) and temperature (lower block) on the 16 comparison validation maps, 128 draws
+  per map. RMSE change vs residual diffusion: both quantities together, 95\% bootstrap interval over maps, and the
+  number of maps on which the flow is better. Totals: RMSE of the sample-median column (dex) and mass-weighted
+  temperature (K). Texture: 0 = true small-scale power. Selected checkpoints as in Table~\ref{tab:fff:hyper}.}
+  \label{tab:fff:val16}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+     & residual diffusion (4c) & direct FFF (F2) & residual FFF (F3) & residual FFF + ES (F4) & F4 + 3D decoder \\
+    \midrule
+    RMSE change vs diffusion & --- & $+92.1\%$ [$+76$, $+111$], 0/16 & $\approx-1\%^{a}$ & $-0.1\%$ [$-0.5$, $+0.3$], 9/16 & $+2.7\%$ [$+1.6$, $+3.6$], 1/16 \\
+    \midrule
+    density RMSE [dex]       & 0.236 & 0.388 & 0.235 & 0.236 & 0.239 \\
+    68\% coverage            & 0.595 & 0.657 & 0.712 & 0.614 & 0.644 \\
+    calibration error        & 0.061 & 0.018 & 0.041 & 0.045 & 0.024 \\
+    68\% half-width [dex]    & 0.131 & 0.337 & 0.198 & 0.147 & 0.158 \\
+    widening factor $s$      & 1.21  & 1.05  & 0.92  & 1.18  & 1.09 \\
+    texture, one draw        & 0.161 & 1.131 & 0.693 & 0.584 & 0.650 \\
+    texture, posterior mean  & 0.251 & 0.360 & 0.216 & 0.210 & 0.195 \\
+    \midrule
+    temperature RMSE [K]     & 0.150 & 0.372 & 0.148 & 0.150 & 0.159 \\
+    68\% coverage            & 0.512 & 0.666 & 0.766 & 0.649 & 0.673 \\
+    calibration error        & 0.121 & 0.011 & 0.086 & 0.028 & 0.022 \\
+    68\% half-width [K]      & 0.054 & 0.313 & 0.123 & 0.084 & 0.095 \\
+    widening factor $s$      & 1.47  & 1.02  & 0.77  & 1.09  & 1.02 \\
+    texture, one draw        & 0.128 & 1.452 & 0.739 & 0.580 & 0.675 \\
+    texture, posterior mean  & 0.179 & 0.317 & 0.121 & 0.119 & 0.128 \\
+    \midrule
+    column RMSE [dex]        & 0.0159 & 0.0174 & 0.0551 & 0.0434 & \textbf{0.0149} \\
+    mass-weighted $T$ RMSE [K] & 0.0263 & 0.0139 & 0.1178 & 0.0784 & \textbf{0.0199} \\
+    \bottomrule
+  \end{tabular}}
+  \par\smallskip\raggedright\footnotesize
+  $^{a}$ F3 was compared in a first round against diffusion stage~3 ($+0.8\%$ [$+0.5$, $+1.1$]) in which stage~4c was
+  $+1.6\%$; per quantity its RMSE is $0.5\%$ (density) and $1.7\%$ (temperature) below that of stage~4c.
+\end{table}
+
+\paragraph{Accuracy.} The direct flow is almost twice as inaccurate as residual diffusion and worse on every map,
+which repeats the diffusion result that a generator of the whole cube cannot match a regression of its mean. All
+residual flows have the accuracy of residual diffusion within a few per cent, because their posterior means are all
+close to $\vmu$; F4 is indistinguishable from diffusion (9 of 16 maps better). The 3D decoder block costs
+$2.7\%$, mostly in temperature ($+6.2\%$).
+
+\paragraph{Calibration.} Figure~\ref{fig:fff:calibration} shows the coverage at every credibility level. Residual
+diffusion is too narrow, most of all in temperature (68\% coverage 0.51, $s=1.47$). The pure-likelihood flow F3 errs on
+the other side (0.71 and 0.77, $s<1$), close to the initial Gaussian. The energy score narrows it to slightly
+overconfident (F4: 0.61 and 0.65), and with the 3D decoder block the coverage is within 0.04 of nominal at the 68\%
+level and within 0.02--0.03 on average over all levels, with $s=1.09$ and $1.02$: the best-calibrated residual model
+of this project, without any recalibration. The direct flow is well calibrated too, but around a much worse mean
+(intervals 2.6 and 5.8 times wider than those of diffusion).
+
+\paragraph{Totals.} The flows trained without the totals term (F3) have line-of-sight totals 3.5--4.5 times worse than
+diffusion: independent per-cell noise does not add up to a consistent column. The totals energy score improves them
+(F4) and the 3D decoder block, which lets cells along a sightline coordinate, makes them the best of all residual
+models (column 0.015\,dex, mass-weighted temperature 0.020\,K vs 0.016 and 0.026 for diffusion). The direct flow
+also has good totals, presumably because its per-sightline backbone models whole profiles from the start.
+
+\paragraph{Single draws.} The weakness of all flows is the texture of a single draw (Fig.~\ref{fig:fff:slices}). A
+diffusion draw has the true small-scale power to within $\approx0.16$ in $\log_{10}P$; a flow draw has on average about four times
+the true power (texture 0.58--0.74), and 8--16 times at the smallest scales: its residual is close to uncorrelated
+pixel noise on top of $\vmu$, as in the initial Gaussian. The posterior means of the flows have a lower texture error than that of diffusion (0.20--0.22 vs 0.25 in density),
+but partly because the noise left over after averaging 128 draws adds back small-scale power, not because they are
+more realistic.
+A single flow draw is therefore a valid sample in the sense of per-cell marginal statistics but not a plausible cube.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.9\textwidth]{figures/calibration_dens_T.pdf}
+  \caption{Calibration on val16: fraction of true values inside the central interval of the draws vs the nominal
+  credibility, for density and temperature. The diagonal is perfect calibration; below it the posterior is too
+  narrow.}
+  \label{fig:fff:calibration}
+\end{figure}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/slices.pdf}
+  \caption{Cell 32 (the middle of the sightline) of val16 map 14: truth, stage-2 mean, one draw of each model, and the
+  posterior mean of F4. All panels of a row share the colour scale. The flow draws are the stage-2 mean plus nearly
+  uncorrelated pixel noise; the diffusion draw has coherent, if not the true, structure.}
+  \label{fig:fff:slices}
+\end{figure}
+
+\subsubsection{Ablations}
+\label{sec:fff:ablations}
+
+Table~\ref{tab:fff:ablation} lists the variants trained to understand the flows, all residual and all from the
+stage-2 network.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Ablations on val16 (density / temperature). RMSE change vs residual diffusion (4c) for both quantities
+  together, with 95\% bootstrap interval. ``ES from start'' and engression: selected checkpoint at epoch 0
+  (Sect.~\ref{sec:fff:selection}), i.e.\ practically the initial Gaussian of Eq.~(\ref{eq:fff:init}).}
+  \label{tab:fff:ablation}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    Variant & RMSE change & 68\% coverage & calibration error & texture, one draw & column [dex] & $T_\mathrm{mw}$ [K] \\
+    \midrule
+    F4 ($\beta=100$, $T=1$)            & $-0.1\%$ [$-0.5$, $+0.3$] & 0.614 / 0.649 & 0.045 / 0.028 & 0.58 / 0.58 & 0.043 & 0.078 \\
+    \midrule
+    $\beta=10$ (pure FFF, 30 ep.)       & $-0.8\%$ [$-1.3$, $-0.3$] & 0.625 / 0.650 & 0.037 / 0.021 & 0.60 / 0.60 & 0.053 & 0.098 \\
+    $\beta=1000$ (pure FFF, 30 ep.)     & $-0.8\%$ [$-1.2$, $-0.3$] & 0.729 / 0.780 & 0.052 / 0.097 & 0.72 / 0.76 & 0.055 & 0.121 \\
+    ES from start (epoch 0)            & $-0.7\%$ [$-1.2$, $-0.3$] & 0.753 / 0.804 & 0.069 / 0.118 & 0.75 / 0.81 & 0.054 & 0.119 \\
+    engression (epoch 0)               & $-0.7\%$ [$-1.2$, $-0.3$] & 0.754 / 0.804 & 0.069 / 0.118 & 0.75 / 0.81 & 0.054 & 0.119 \\
+    \midrule
+    F4, temperature $T=0.85$           & $-0.9\%$ [$-1.2$, $-0.5$] & 0.491 / 0.560 & 0.136 / 0.088 & 0.45 / 0.46 & 0.065 & 0.109 \\
+    F4, temperature $T=0.7$            & $-0.9\%$ [$-1.3$, $-0.5$] & 0.397 / 0.474 & 0.204 / 0.151 & 0.35 / 0.37 & 0.070 & 0.115 \\
+    F4, temperature $T=0.5$            & $-0.9\%$ [$-1.3$, $-0.5$] & 0.284 / 0.356 & 0.290 / 0.237 & 0.26 / 0.26 & 0.072 & 0.117 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\paragraph{Reconstruction weight.} $\beta=10$ is the only run whose validation ES improved until the end, and it is
+as well calibrated as F4 without any energy score; $\beta=1000$ stays near the initial Gaussian (best epoch 4),
+because the strong reconstruction term keeps the decoder close to the inverse of an encoder that hardly moves. A
+smaller $\beta$, possibly with longer training, is the most promising setting for further flow runs.
+
+\paragraph{The initial Gaussian.} The epoch-0 checkpoints of ``ES from start'' and engression show what
+Eq.~(\ref{eq:fff:init}) alone achieves: the accuracy of $\vmu$, coverage 0.75 / 0.80 (too wide), texture 0.75 / 0.81,
+and poor totals. Every trained flow improves on it in calibration and totals, and the gain in texture
+($0.75\to0.58$) is the full extent of the spatial structure the flows learned.
+
+\paragraph{Sampling temperature.} Figure~\ref{fig:fff:temperature} shows that lowering $T$ does smooth the single
+draws (texture $0.58\to0.26$), but the coverage falls in proportion (0.61 $\to$ 0.28 in density at $T=0.5$) and even
+$T=0.5$ is still noisier than a diffusion draw. The RMSE of the posterior mean improves by $0.9\%$, the trivial gain
+of averaging smaller noise. Temperature scaling therefore trades calibration for smoothness and is not a substitute
+for spatially correlated samples.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/temperature_sweep.pdf}
+  \caption{Sampling temperature of F4: 68\% coverage (left), texture error of one draw (middle) and RMSE of the
+  posterior mean relative to $T=1$ (right). Dotted lines: residual diffusion (4c); grey line: nominal 0.68.}
+  \label{fig:fff:temperature}
+\end{figure}
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Results: magnetic field}
+\label{sec:fff:bfield}
+
+Table~\ref{tab:fff:bfield} compares the three magnetic-field flows with the final magnetic-field residual diffusion
+model (stage~4c) on the 16 comparison maps. The orientation error is the smallest angle between the estimated and
+the true $\psi_B$ (0--$90^\circ$; the point estimate is the circular mean of the draws), and the orientation coverage
+is the fraction of cells whose true $\psi_B$ lies within the central 68\% of the draws' angular deviations from that
+mean.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Magnetic field on the 16 comparison validation maps (2560 sightlines $\times$ 64 cells, 128 draws each).
+  LOS mean: the line-of-sight mean of each quantity, median of the draws vs truth.}
+  \label{tab:fff:bfield}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+     & residual diffusion (4c) & residual FFF (F3) & residual FFF + ES (F4) & F4 + 3D decoder \\
+    \midrule
+    $\psi_B$ median error [deg]           & 6.44 & 6.47 & 6.45 & 6.46 \\
+    $\psi_B$ 68\% coverage                & 0.59 & 0.72 & 0.63 & 0.63 \\
+    $\psi_B$ 68\% half-width [deg]        & 9.4  & 11.8 & 8.6  & 8.4 \\
+    $\sin^2\gamma_B$ RMSE                 & 0.124 & 0.124 & 0.124 & 0.124 \\
+    $\sin^2\gamma_B$ 68\% coverage        & 0.71 & 0.78 & 0.72 & 0.71 \\
+    $\sin^2\gamma_B$ 68\% half-width      & 0.112 & 0.129 & 0.101 & 0.098 \\
+    $\log_{10}|B|$ RMSE [dex]             & 0.144 & 0.144 & 0.145 & 0.145 \\
+    $\log_{10}|B|$ 68\% coverage          & 0.47 & 0.62 & 0.53 & 0.52 \\
+    $\log_{10}|B|$ 68\% half-width [dex]  & 0.087 & 0.114 & 0.091 & 0.089 \\
+    \midrule
+    LOS-mean $\psi_B$ error [deg]         & 2.63 & 2.68 & 2.65 & 2.66 \\
+    LOS-mean $\sin^2\gamma_B$ RMSE        & 0.050 & 0.049 & 0.049 & 0.049 \\
+    LOS-mean $\log_{10}|B|$ RMSE [dex]    & 0.092 & 0.091 & 0.092 & 0.092 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+The picture is that of dust. All models have the same point-estimate accuracy (differences below 1\%), the
+accuracy of the stage-2 mean, and the same line-of-sight means, which appear to be at the information limit of the
+data. The flows differ from diffusion only in their uncertainties (Fig.~\ref{fig:fff:bcal}): F4 and the 3D decoder
+give \emph{narrower} orientation intervals than diffusion (8.4--8.6$^\circ$ vs 9.4$^\circ$) that nevertheless contain the
+truth more often (0.63 vs 0.59), and a less overconfident field strength (0.52--0.53 vs 0.47 at similar width). F3
+is the best calibrated in field strength (0.62) but too wide in orientation and inclination; its selected
+checkpoint is epoch 3, so it is largely the initial Gaussian. All models remain overconfident in $\log_{10}|B|$; in
+the diffusion run this was traced to overfitting of the stage-2 regression (validation RMSE 1.30 times the training
+RMSE), which presumably makes the training residuals, and therefore $\mathbf{r}_\mathrm{std}$, too small; a residual
+generator trained on those residuals cannot correct this. As for dust, single flow draws are speckled, while diffusion draws are smooth but
+blobby; neither reproduces the filamentary texture of the true field.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/calibration_bfield.pdf}
+  \caption{Calibration of the magnetic-field models on val16: orientation (angular intervals around the circular
+  mean), inclination ($\sin^2\gamma_B$) and field strength.}
+  \label{fig:fff:bcal}
+\end{figure}
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{The information limit}
+\label{sec:fff:limit}
+
+Both generative approaches, residual diffusion and residual free-form flows, reach the same accuracy for dust and
+for the magnetic field, and both posterior means are essentially the stage-2 mean $\vmu$. This raises the question of
+whether any model could do better with these maps. The same test is reported for the diffusion model in \diffref{};
+here it is applied to the flows as well. Numbers are for val16; the code is in \texttt{Diffusion\_3D\_new/tools/}
+(\texttt{emulator.py}, \texttt{tta\_mu.py}).
+
+\paragraph{Averaging over rotations.} A cheap check of how much accuracy is left in the regression itself: $\vmu$
+is predicted for the eight rotations and mirror images of each validation map, transformed back, and averaged. This
+lowers the RMSE of $\vmu$ on val16 by $1.2\%$ in density and $1.5\%$ in temperature (14 of 16 maps better; whole maps
+$1.1\%$ and $1.6\%$), and for the magnetic-field regression by $4.6\%$ in the median orientation error and $2.4\%$
+in $\log_{10}|B|$. The gain is real but small, as expected for a regression that is already close to the best
+estimate the data allow. It has not yet been propagated through the residual models (diffusion or flows), which use $\vmu$ as input and offset.
+
+\paragraph{A learned forward model.} The optically thin emission check of the diffusion-model evaluation is too crude to decide whether
+model cubes are less consistent with the observations than the true cubes: its own error for the true cubes
+(0.024--0.026\,dex in the far-IR on the test maps) is about as large as the difference. The forward direction, from a
+cube to its emission, is well posed, so it can be learned instead. An emulator (residual MLP, width 1024, six blocks,
+$128\to38$ standardised values per sightline) was trained on the 18.9\,M training sightlines for 40\,000 steps of
+8192 sightlines (20\,min). Its held-out error is 0.023\,dex in the far-IR and 0.027\,dex in the mid-IR (at most
+0.040\,dex in a single band), barely better than the thin model in the far-IR: the 64-cell profile of a sightline
+does not determine its emission more precisely than this, presumably because of structure below the cell size.
+
+For every model, the emulator is applied to the true cube and to each of the 128 draws at the 160 comparison pixels of
+the 16 validation maps, and its prediction is compared with the observed intensities. If the observations could tell
+the draws from the truth, the truth would fit them better than the draws. Table~\ref{tab:fff:limit} gives the RMS misfit
+and the rank of the truth among the draws (the fraction of draws that fit better than the truth): 0.5 means that the
+truth is indistinguishable from a draw, 0 that the truth always fits best.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Consistency of the draws with the observations, measured with the learned forward model on the 16
+  validation maps (160 pixels per map, 128 draws). Misfit: RMS over sightlines and bands of
+  emulator$(\mathbf{x})-\log_{10}I_\mathrm{obs}$; the value for the true cubes is the emulator's own error. Rank:
+  fraction of the draws that fit better than the truth, averaged over sightlines (0.5: indistinguishable).}
+  \label{tab:fff:limit}
+  \small
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+     & \multicolumn{3}{c}{far-IR (24 bands)} & \multicolumn{2}{c}{mid-IR (14 bands)} \\
+    \cmidrule(lr){2-4}\cmidrule(l){5-6}
+     & misfit, truth [dex] & misfit, draws [dex] & rank of truth & misfit, draws [dex] & rank of truth \\
+    \midrule
+    residual diffusion (4c)       & 0.023 & 0.029 & 0.42 & 0.046 & 0.23 \\
+    residual FFF + ES (F4)        & 0.023 & 0.057 & 0.24 & 0.135 & 0.04 \\
+    F4 + 3D decoder               & 0.023 & 0.036 & 0.35 & 0.154 & 0.04 \\
+    direct FFF (F2)               & 0.023 & 0.019 & 0.59 & 0.062 & 0.41 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\paragraph{Interpretation.} Three findings together describe how close the models are to the information limit of
+the maps.
+\begin{enumerate}
+  \item \textbf{Accuracy is set by the regression.} The posterior means of all residual models, diffusion and
+        free-form flows alike, lie within about $1\%$ of $\vmu$, and residual models of very different quality as
+        samplers have the same RMSE. A better generator of the residual cannot improve the mean; only a better $\vmu$
+        or more information can.
+  \item \textbf{In the far-IR, the final draws are nearly as consistent with the observations as the truth.} The
+        rank of the truth is 0.42 for stage~4c, close to the 0.5 of indistinguishable cubes, and the energy-score
+        fine-tuning moved it there from 0.26 (stage~3). The remaining gap (draws 0.029 vs truth 0.023\,dex) is of
+        the order of the emulator's own error, so a guidance of the samples towards the far-IR observations could
+        gain little.
+  \item \textbf{The far-IR emission is nearly degenerate in the cube.} The direct per-sightline flow, whose posterior
+        mean is $92\%$ less accurate than that of residual diffusion, produces draws that fit the far-IR observations
+        as well as the true cubes do (rank 0.59, misfit 0.019\,dex). Cubes that differ by about 0.4\,dex per cell
+        thus produce the same far-IR emission to within the emulator's precision; this is the degeneracy that
+        limits the per-cell accuracy, and it is also why emission consistency alone is not a measure of accuracy.
+\end{enumerate}
+The mid-IR is different: there the truth fits clearly better than the draws (rank 0.23 for stage~4c), so the mid-IR
+bands of this data set contain information on the hottest cells of a sightline that the model does not fully use.
+That information is, however, an artefact of the idealised data: the mid-IR emission is computed without scattering,
+which dominates real mid-IR observations, so it is deliberately not used as a training target.
+
+\paragraph{Caveats.} The test is limited by the emulator, whose error (0.023\,dex) is as large as the effects
+measured, and the emulator was trained on true cubes only, so it may be less accurate for unusual model cubes (which
+lowers their rank) and more accurate for very smooth, typical ones (which raises it). The rank is therefore a
+qualitative rather than an exact measure. It is computed on validation maps only.
+
+\paragraph{What this means for the flows.} The flows' draws are less consistent with the observations than those of
+residual diffusion: rank 0.24 (F4) and 0.35 (with the 3D decoder block) in the far-IR, and in the mid-IR the truth fits
+better than almost every draw (rank 0.04). The speckle of the flow draws creates isolated hot cells whose mid-IR
+emission the observations rule out. The observations thus contain information that the flows' samples violate, even
+where their per-cell calibration is better than that of diffusion. A sample-level consistency term, for example the
+emulator misfit of the decoder's samples in the loss, is the natural way to use it.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Development history}
+\label{sec:fff:history}
+
+Before the experiments of this section, free-form flows had been applied to the same data set in a separate code
+base (\texttt{STARFORGE/FreeFormFlows}, documented in \texttt{slos\_fine\_tuning.tex}): small per-sightline flows
+(MLP width 192) with spectral-ratio features, multiscale ring features of the $9\times9$ neighbourhood, and
+frozen-backbone spatial adapters. The best of them reached 0.310\,dex / 0.225\,K on its own 16 test maps, about the
+level of the per-sightline diffusion model and the direct diffusion model (I), and far from residual diffusion. This
+motivated the present design, which transfers the networks, the residual formulation and the evaluation of the
+diffusion pipeline unchanged, so that the generator is the only difference. The order of the experiments was
+F1, F3 (both stopped early for the magnetic-field diffusion run; F1 was later retrained in full), F2 and F4
+(3--4 Dec), the ablations and the 3D decoder (4 Dec), and the magnetic-field flows (6--7 Dec).
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Discussion and limitations}
+\label{sec:fff:discussion}
+
+\paragraph{What the flows offer.} With the regression mean as a backbone, a free-form flow gives the same accuracy as
+residual diffusion, better calibrated per-cell uncertainties without recalibration, and (with a 3D decoder block)
+the best line-of-sight totals, with one network call per draw instead of 63. For applications that need posterior
+intervals or integrated quantities over many maps, this is an attractive trade.
+
+\paragraph{What they do not offer.} The flows have not learned spatially coherent residuals: their draws are the
+regression mean plus nearly independent noise. For any use of single draws as plausible cubes (morphology, power
+spectra, input to further simulations) residual diffusion remains the better generator. The validation energy
+scores show that training barely moves the residual flows away from their Gaussian initialisation, so part of their
+good calibration is inherited from it, not learned.
+
+\paragraph{Checkpoint selection.} Selecting the checkpoint by the validation energy score on 8 maps picked very early
+epochs in several runs (Table~\ref{tab:fff:hyper}). The final checkpoints, which had seen the full schedule, were not
+evaluated for F2, F3, the magnetic-field F3, ES from start and engression; doing so would show whether later
+epochs give more structured draws at the price of the energy score.
+
+\paragraph{Incomplete schedules.} The dust F3 ran 10 of its 60 planned epochs, and all fine-tuning runs are short
+(24 epochs). The $\beta=10$ run, which was still improving, suggests that longer training with a weaker
+reconstruction term may pay off.
+
+\paragraph{Validation only.} All results are on validation maps. The test maps were used once for the final
+diffusion model and must not be used for model development; a flow would have to be fixed on validation maps first
+and then evaluated once on the test maps with the protocol of the diffusion model.
+
+\paragraph{Idealised observations.} As for the diffusion models, the maps are noise-free, the mid-IR bands are
+unrealistically faint, and the polarisation is computed without scattering, so all accuracies are upper limits.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Reproducibility}
+\label{sec:fff:repro}
+
+\begingroup\sloppy
+The code is in \texttt{STARFORGE/FreeFormFlows/fff3d}, which imports the data loading, networks, stage-2 regression,
+totals and evaluation code of \texttt{STARFORGE/Diffusion\_3D\_new} (\texttt{paths.py}). All settings are in
+\texttt{configs/} (dust) and \texttt{configs/bfield/} (magnetic field); \texttt{fff\_base.py} and
+\texttt{bfield/fbbase.py} hold the shared settings and each run configuration only adds its own. Outputs
+(checkpoints, \texttt{losses.csv}, evaluations) are in \texttt{fff3d/output/} and \texttt{fff3d/output/bfield/}. The
+figures of this section are produced by \texttt{docs/thesis/make\_figures.py} from these outputs. Table~\ref{tab:fff:files}
+lists the entry points.\par\endgroup
+
+\begin{table}[tbp]
+  \centering
+  \caption{Entry points of the code (run from \texttt{fff3d}).}
+  \label{tab:fff:files}
+  \small
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.47\textwidth}>{\raggedright\arraybackslash}p{0.48\textwidth}@{}}
+    \toprule
+    Command & Purpose \\
+    \midrule
+    \texttt{train.py -c configs/f3\_residual.py}          & train one run (any configuration) \\
+    \texttt{queue.sh STATUS train:CFG eval:RUN \dots}     & run a list of trainings and evaluations in sequence \\
+    \texttt{evaluate\_fff.py output/RUN [--temperature T]} & 128 whole-map draws on val16 (Diffusion\_3D\_new format) \\
+    \texttt{evaluate\_fff.py output/bfield/RUN}\newline\texttt{\ \ --config configs/bfield/fbbase.py} & the same for the magnetic field \\
+    \texttt{Diffusion\_3D\_new/compare\_val16.py}          & dust comparison metrics (Table~\ref{tab:fff:val16}) \\
+    \texttt{Diffusion\_3D\_new/bfield\_plots.py}           & magnetic-field metrics and figures (Table~\ref{tab:fff:bfield}) \\
+    \texttt{nets.py}, \texttt{fff\_loss.py}               & encoder/decoder and the FFF / energy-score loss \\
+    \texttt{Diffusion\_3D\_new/tools/emulator.py}        & learned forward model, information-limit test (Table~\ref{tab:fff:limit}) \\
+    \bottomrule
+  \end{tabular}
+\end{table}

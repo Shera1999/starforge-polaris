@@ -1,0 +1,31 @@
+% Overview of the four-stage training pipeline and of posterior sampling (TikZ, \input from training.tex).
+\begin{tikzpicture}[font=\footnotesize,
+  stage/.style={draw, rounded corners=2pt, fill=#1, align=center, minimum height=21mm, text width=33mm, inner sep=2pt, font=\scriptsize},
+  stage/.default=blue!6,
+  data/.style={draw, fill=gray!8, align=center, inner sep=3pt, rounded corners=1pt},
+  init/.style={-{Latex[length=2mm]}, thick, dashed, black!60},
+  use/.style={-{Latex[length=2mm]}, thick, blue!60!black},
+  lbl/.style={font=\scriptsize, align=center, text=black!70}]
+
+  \node[stage] (s1) at (0,0) {\textbf{Stage 1: SLoS}\\[1pt] per-sightline\\ conditional diffusion\\ $D_\theta(\tilde{\mathbf{x}}_{ij};\sigma,\tilde{\mathbf{y}}_{ij})$\\[1pt]{\scriptsize random initialisation}};
+  \node[stage=orange!8] (s2) at (41mm,0) {\textbf{Stage 2: regression}\\[1pt] mean cube $\boldsymbol{\mu}(\tilde{\mathbf{y}})$:\\ stage 1 $+$ 2D spatial,\\ whole-map, 3D layers\\[1pt]{\scriptsize MSE loss}};
+  \node[stage=green!8] (s3) at (82mm,0) {\textbf{Stage 3: residual}\\[1pt] diffusion model of\\ $\mathbf{r}=(\tilde{\mathbf{x}}-\boldsymbol{\mu})/\mathbf{r}_\mathrm{std}$\\ conditioned on $[\tilde{\mathbf{y}},\boldsymbol{\mu}]$\\[1pt]{\scriptsize EDM loss}};
+  \node[stage=red!7] (s4) at (123mm,0) {\textbf{Stage 4: fine-tune}\\[1pt] $+$ energy score\\ on samples and on\\ sightline totals\\[1pt]{\scriptsize 4a $\to$ 4b $\to$ 4c}};
+
+  \draw[init] (s1) -- node[above, lbl] {init.} (s2);
+  \draw[init] (s2) -- node[above, lbl] {init.} (s3);
+  \draw[init] (s3) -- node[above, lbl] {init.} (s4);
+
+  \node[data, text width=150mm] (d) at (61.5mm, 22mm) {\textbf{Training data}: 4614 maps of 1538 boxes (18.9\,M sightlines)\\
+     $\mathbf{y}$: $64\times64$ pixels $\times$ 38 bands ($\log_{10} I_\nu$) \quad
+     $\mathbf{x}$: $64\times64$ sightlines $\times$ 64 cells $\times$ ($\log_{10}\rho_\mathrm{d}$, $T_\mathrm{d}$)};
+  \foreach \s in {s1, s2, s3, s4} \draw[-{Latex[length=2mm]}, thick, black!45] (d.south -| \s.north) -- (\s.north);
+
+  \draw[use] ([xshift=6mm]s2.south) -- ++(0,-5mm) -| node[pos=0.25, below, lbl] {frozen $\boldsymbol{\mu}(\tilde{\mathbf{y}})$: input and offset of stages 3--4} ([xshift=-6mm]s3.south);
+
+  \node[data, fill=yellow!8, text width=150mm, align=left] (smp) at (61.5mm, -30mm) {\textbf{Posterior sampling} for an observed map $\mathbf{y}$ ($64\times64\times38$):\\[1pt]
+    \ \ 1.\ standardise, $\tilde{\mathbf{y}}$; compute the mean cube $\boldsymbol{\mu}(\tilde{\mathbf{y}})$ with the stage-2 network (once per map)\\
+    \ \ 2.\ draw $\mathbf{r}$ with the stage-4 model: 32 Heun steps from $\sigma=80$ to $0.002$, all $64^2$ sightlines jointly\\
+    \ \ 3.\ $\mathbf{x} = \text{unscale}\bigl(\boldsymbol{\mu}+\mathbf{r}_\mathrm{std}\odot\mathbf{r}\bigr)$; repeat step 2--3 for every posterior draw};
+  \draw[use] (s4.south) -- (smp.north -| s4.south);
+\end{tikzpicture}

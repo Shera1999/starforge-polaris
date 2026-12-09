@@ -1,0 +1,82 @@
+% Stage-2 network: stage-1 backbone + 2D spatial layers + whole-map context + 3D depth block (TikZ).
+\begin{tikzpicture}[font=\footnotesize, node distance=2.2mm,
+  blk/.style={draw, rounded corners=1pt, fill=blue!10, minimum width=5.5mm, minimum height=13mm, inner sep=0pt, font=\scriptsize},
+  new/.style={draw, rounded corners=1pt, fill=green!15, minimum width=5.5mm, minimum height=13mm, inner sep=0pt, font=\scriptsize, align=center},
+  op/.style={draw, rounded corners=1.5pt, fill=blue!6, align=center, minimum height=6mm, inner sep=2pt},
+  nw/.style={draw, rounded corners=1.5pt, fill=green!12, align=center, minimum height=5.5mm, inner sep=2pt, text width=50mm},
+  io/.style={align=center, inner sep=1pt},
+  ar/.style={-{Latex[length=1.5mm]}, semithick},
+  sum/.style={draw, circle, inner sep=0pt, minimum size=3.6mm}]
+
+  % ---- top row: the 2D network ---------------------------------------------------------------------------------
+  \node[io] (x0) {$\mathbf{0}$\\[-1pt]{\scriptsize $\sigma_r=5$}};
+  \node[op, right=3mm of x0, minimum height=13mm, text width=8mm] (inp) {in\\ proj.};
+  \node[blk, right=of inp] (b0) {\rotatebox{90}{B0}};
+  \node[blk, right=of b0] (b1) {\rotatebox{90}{B1}};
+  \node[blk, right=of b1] (b2) {\rotatebox{90}{B2}};
+  \node[new, right=of b2] (m1) {\rotatebox{90}{2D, $d{=}1$}};
+  \node[blk, right=of m1] (b3) {\rotatebox{90}{B3}};
+  \node[blk, right=of b3] (b4) {\rotatebox{90}{B4}};
+  \node[new, right=of b4] (m2) {\rotatebox{90}{2D, $d{=}2$}};
+  \node[blk, right=of m2] (b5) {\rotatebox{90}{B5}};
+  \node[blk, right=of b5] (b6) {\rotatebox{90}{B6}};
+  \node[new, right=of b6] (m3) {\rotatebox{90}{2D, $d{=}4$}};
+  \node[new, right=of m3, fill=green!28] (g) {\rotatebox{90}{whole map}};
+  \node[blk, right=of g] (b7) {\rotatebox{90}{B7}};
+  \node[op, right=of b7, minimum height=13mm, text width=8mm] (outp) {LN,\\ out\\ proj.};
+  \node[io, right=3mm of outp] (D) {$D_\theta(\mathbf{0};\sigma_r,\tilde{\mathbf{y}})$\\[-1pt]{\scriptsize $64^2\times128$}};
+  \foreach \a/\b in {x0/inp, inp/b0, b0/b1, b1/b2, b2/m1, m1/b3, b3/b4, b4/m2, m2/b5, b5/b6, b6/m3, m3/g, g/b7, b7/outp, outp/D}
+    \draw[ar] (\a) -- (\b);
+  \node[draw, dashed, rounded corners, fit=(inp)(b0)(b7)(outp), inner sep=1.5mm] (net2d) {};
+  \node[font=\scriptsize, anchor=south west] at (net2d.north west) {2D network \ (blue: stage-1 weights; green: new, zero-initialised)};
+  \node[font=\scriptsize, anchor=north west, text=black!70] at (net2d.south west) {FiLM conditioning $\mathbf{c}(\tilde{\mathbf{y}}_{ij},\sigma_r)$ in every block B0--B7, as in stage 1};
+
+  % ---- 3D block ------------------------------------------------------------------------------------------------
+  \node[nw, below=11mm of D, text width=22mm, minimum height=9mm, fill=green!22] (r3) {\textbf{3D depth block}};
+  \node[io, below=4mm of r3] (mu) {$\boldsymbol{\mu}(\tilde{\mathbf{y}})$\\[-1pt]{\scriptsize $64^2\times128$}};
+  \draw[ar] (D) -- node[right, font=\scriptsize, align=left] {reshape to a cube\\ $2\times64\times64\times64$} (r3);
+  \draw[ar] (r3) -- (mu);
+
+  % ---- insets --------------------------------------------------------------------------------------------------
+  \begin{scope}[shift={(0,-50mm)}, node distance=1.6mm]
+    \node[io] (sh) {$\mathbf{h}$ ($H\times W\times1024$)};
+    \node[nw, below=of sh] (s1) {LayerNorm, Linear $1024\to128$, SiLU};
+    \node[nw, below=of s1] (s2) {Conv2d $3\times3$, dilation $d$, SiLU};
+    \node[nw, below=of s2] (s3) {Conv2d $3\times3$, dilation $d$, SiLU};
+    \node[nw, below=of s3] (s4) {Linear $128\to1024$ {\scriptsize (zero init.)}};
+    \node[sum, below=of s4] (s5) {$+$};
+    \foreach \a/\b in {sh/s1, s1/s2, s2/s3, s3/s4, s4/s5} \draw[ar] (\a) -- (\b);
+    \draw[ar] (sh.west) -- ($(s1.west |- sh.west)+(-2.5mm,0)$) |- (s5.west);
+    \coordinate (e1) at ($(s1.west)+(-3mm,0)$);
+    \node[draw, dashed, rounded corners, fit=(sh)(s1)(s5)(e1), inner sep=1.5mm] (bx1) {};
+    \node[font=\scriptsize, anchor=south] at (bx1.north) {2D spatial layer (after B2, B4, B6)};
+  \end{scope}
+
+  \begin{scope}[shift={(60mm,-50mm)}, node distance=1.6mm]
+    \node[io] (gh) {$\mathbf{h}$};
+    \node[nw, below=of gh] (g1) {LayerNorm, Linear $1024\to128$, SiLU};
+    \node[nw, below=of g1] (g2) {mean over all $H\times W$ pixels};
+    \node[nw, below=of g2] (g3) {Linear $128\to128$, SiLU};
+    \node[nw, below=of g3] (g4) {Linear $128\to1024$ {\scriptsize (zero init.)}};
+    \node[sum, below=of g4] (g5) {$+$};
+    \foreach \a/\b in {gh/g1, g1/g2, g2/g3, g3/g4} \draw[ar] (\a) -- (\b);
+    \draw[ar] (g4) -- node[right, font=\scriptsize] {every pixel} (g5);
+    \draw[ar] (gh.west) -- ($(g1.west |- gh.west)+(-2.5mm,0)$) |- (g5.west);
+    \coordinate (e2) at ($(g1.west)+(-3mm,0)$);
+    \node[draw, dashed, rounded corners, fit=(gh)(g1)(g5)(e2), inner sep=1.5mm] (bx2) {};
+    \node[font=\scriptsize, anchor=south] at (bx2.north) {whole-map context (after B6)};
+  \end{scope}
+
+  \begin{scope}[shift={(120mm,-50mm)}, node distance=1.6mm]
+    \node[io, text width=52mm] (ri) {cube (2) $\Vert$ obs.\ embedding (16) $\Vert$ depth code (9)};
+    \node[nw, below=of ri] (r1) {Conv3d $3^3$, $27\to64$ channels};
+    \node[nw, below=of r1] (r2) {4 residual blocks ($d=1,2,4,8$):\\ GN, SiLU, Conv3d $3^3$ (dil.\ $d$),\\ GN, SiLU, Conv3d $3^3$ (dil.\ $d$)};
+    \node[nw, below=of r2] (r3i) {GN, SiLU, Conv3d $64\to2$ {\scriptsize (zero)}};
+    \node[sum, below=of r3i] (r4) {$+$};
+    \foreach \a/\b in {ri/r1, r1/r2, r2/r3i, r3i/r4} \draw[ar] (\a) -- (\b);
+    \draw[ar] (ri.east) -- ($(r2.east |- ri.east)+(2.5mm,0)$) |- node[pos=0.8, below, font=\scriptsize] {cube} (r4.east);
+    \coordinate (e3) at ($(r2.east)+(3mm,0)$);
+    \node[draw, dashed, rounded corners, fit=(ri)(r2)(r4)(e3), inner sep=1.5mm] (bx3) {};
+    \node[font=\scriptsize, anchor=south] at (bx3.north) {3D depth block};
+  \end{scope}
+\end{tikzpicture}

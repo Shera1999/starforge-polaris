@@ -1,0 +1,50 @@
+% Stage-1 network: EDM-preconditioned residual MLP with FiLM conditioning (TikZ, \input from training.tex).
+\begin{tikzpicture}[font=\footnotesize,
+  op/.style={draw, rounded corners=1.5pt, fill=blue!6, align=center, minimum height=6mm, inner sep=2pt},
+  cnd/.style={draw, rounded corners=1.5pt, fill=orange!10, align=center, minimum height=6mm, inner sep=2pt},
+  io/.style={align=center, inner sep=1pt},
+  ar/.style={-{Latex[length=1.6mm]}, semithick},
+  sum/.style={draw, circle, inner sep=0pt, minimum size=4mm}]
+
+  % ---- main path, x = 0 -------------------------------------------------------------------------------------------
+  \node[io] (xin) at (0, 0) {$\tilde{\mathbf{x}}+\sigma\boldsymbol{\epsilon}$ {\scriptsize (128)}};
+  \node[op] (cin) at (0, -1.0) {$\times\, c_\mathrm{in}(\sigma)$};
+  \node[op] (inp) at (0, -2.0) {Linear $128\to1024$};
+  \node[op, minimum height=10mm, text width=30mm, fill=blue!14] (blk) at (0, -3.35) {FiLM residual block\\ $\times\,8$ (width 1024)};
+  \node[op] (ln) at (0, -4.7) {LayerNorm};
+  \node[op] (outp) at (0, -5.7) {Linear $1024\to128$ {\scriptsize (zero init.)}};
+  \node[io] (F) at (0, -6.6) {$F_\theta$};
+  \node[sum] (plus) at (0, -7.6) {$+$};
+  \node[io] (D) at (0, -8.5) {$D_\theta(\tilde{\mathbf{x}}+\sigma\boldsymbol{\epsilon};\sigma,\tilde{\mathbf{y}})$ {\scriptsize (128)}};
+  \foreach \a/\b in {xin/cin, cin/inp, inp/blk, blk/ln, ln/outp, outp/F, plus/D} \draw[ar] (\a) -- (\b);
+  \draw[ar] (F) -- node[right, font=\scriptsize] {$\times\,c_\mathrm{out}(\sigma)$} (plus);
+  \draw[ar] (xin.west) -- (-2.6, 0) |- node[pos=0.75, above, font=\scriptsize] {$\times\,c_\mathrm{skip}(\sigma)$} (plus.west);
+
+  % ---- conditioning ------------------------------------------------------------------------------------------------
+  \node[io] (y) at (4.2, 0) {$\tilde{\mathbf{y}}$ {\scriptsize (38 bands)}};
+  \node[cnd, text width=24mm] (ye) at (4.2, -1.25) {MLP $38\to256$\\ $\to256\to256$ {\scriptsize (ReLU)}};
+  \node[io] (sig) at (7.4, 0) {$\sigma$};
+  \node[cnd] (cn) at (7.4, -0.95) {$c_\mathrm{noise}=\tfrac14\ln\sigma$};
+  \node[cnd, text width=24mm] (ff) at (7.4, -2.05) {Fourier features (128)\\ MLP {\scriptsize (SiLU)}};
+  \node[cnd] (cat) at (5.8, -3.35) {concatenate: $\mathbf{c}\in\mathbb{R}^{256+128}$};
+  \draw[ar] (y) -- (ye); \draw[ar] (sig) -- (cn); \draw[ar] (cn) -- (ff);
+  \draw[ar] (ye.south) -- (ye.south |- cat.north);
+  \draw[ar] (ff.south) -- (ff.south |- cat.north);
+  \draw[ar, orange!70!black] (cat.west) -- node[above, font=\scriptsize, pos=0.45] {$\mathbf{c}$ (every block)} (blk.east);
+
+  % ---- inset: one FiLM residual block -----------------------------------------------------------------------------
+  \node[io] (hin) at (6.2, -4.55) {$\mathbf{h}$};
+  \node[op] (a1) at (6.2, -5.25) {LayerNorm};
+  \node[op] (a2) at (6.2, -6.05) {Linear $1024\to1024$, SiLU};
+  \node[op, fill=orange!10] (a3) at (6.2, -6.85) {$\mathbf{h}\odot(1+\boldsymbol{\gamma})+\boldsymbol{\beta}$};
+  \node[op] (a4) at (6.2, -7.65) {Linear $1024\to1024$};
+  \node[sum] (a5) at (6.2, -8.4) {$+$};
+  \node[io] (hout) at (6.2, -9.0) {$\mathbf{h}'$};
+  \node[cnd] (fl) at (3.4, -6.85) {$(\boldsymbol\gamma,\boldsymbol\beta)=W\mathbf{c}$};
+  \foreach \a/\b in {hin/a1, a1/a2, a2/a3, a3/a4, a4/a5, a5/hout} \draw[ar] (\a) -- (\b);
+  \draw[ar] (fl) -- (a3);
+  \coordinate (rr) at (8.2, -4.55);
+  \draw[ar] (hin.east) -- (rr) |- (a5.east);
+  \node[draw, dashed, rounded corners, fit=(hin)(a2)(hout)(fl)(rr), inner sep=2.5mm] (box) {};
+  \node[font=\scriptsize, anchor=south west] at (box.north west) {one FiLM residual block};
+\end{tikzpicture}

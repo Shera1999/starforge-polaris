@@ -1,0 +1,993 @@
+% =====================================================================================================
+% Thesis section: reconstructing 3D dust density and temperature cubes from multi-band dust-emission maps
+% with a staged conditional diffusion model (code: STARFORGE/Diffusion_3D_new).
+% Include with \input{training}. Required packages in the preamble (see main.tex):
+%   amsmath, amssymb, bm, booktabs, graphicx, tikz (positioning, arrows.meta, fit, calc), natbib, hyperref
+% References are in training.bib. Figures: figures/*.pdf (make_figures.py) and figures/arch_*.tex (TikZ).
+% Every number is taken from the training logs, checkpoints and evaluation summaries listed in
+% Sect. "Reproducibility"; dates are UTC (30 Nov -- 2 Dec 2026).
+% =====================================================================================================
+
+% If this file is used together with the dataset section (dataset_construction.tex), redefine this macro as
+% "Section~\ref{sec:dataset}".
+\providecommand{\datasetref}{the dataset section of this thesis}
+\providecommand{\vx}{\mathbf{x}}
+\providecommand{\vy}{\mathbf{y}}
+\providecommand{\vr}{\mathbf{r}}
+\providecommand{\vmu}{\boldsymbol{\mu}}
+\providecommand{\tx}{\tilde{\mathbf{x}}}
+\providecommand{\ty}{\tilde{\mathbf{y}}}
+
+\section{Reconstructing three-dimensional dust cubes with a staged diffusion model}
+\label{sec:model}
+
+This section describes the machine-learning model that infers the three-dimensional dust density and
+dust temperature of a molecular-cloud region from its dust-emission maps, how it is trained, and how well it
+performs. The observable is a map of $64\times64$ pixels in 38 bands from $3.4\,\mu\mathrm{m}$ to
+$1.38\,\mathrm{mm}$; the quantity of interest is, for every pixel, the profile of dust density and temperature in
+the 64 cells along its line of sight, i.e.\ a $64\times64\times64$ cube of each. The problem is ill-posed: very
+different arrangements of the dust along a sightline can produce almost the same spectrum. The model therefore
+returns a \emph{distribution} of cubes consistent with the observed maps, not a single answer, and it is judged both
+on the accuracy of that distribution's mean and on whether its spread honestly reflects the remaining
+uncertainty.
+
+The final model is a chain of four training stages
+(Fig.~\ref{fig:model:pipeline}): a diffusion model for single sightlines (stage~1), a deterministic regression of
+the mean cube that adds spatial and three-dimensional context (stage~2), a diffusion model for the residual around
+that mean (stage~3), and a fine-tuning of the residual model with proper scoring rules evaluated on generated
+samples (stage~4). On 44 held-out test maps its posterior mean is $24.5\%$ more accurate than the best previous
+model of this project (RMSE $0.236\,\mathrm{dex}$ in density and $0.153\,\mathrm{K}$ in temperature), it is more
+accurate on every one of the 44 maps, and its uncertainty intervals are 25--30\% narrower at the same coverage.
+
+Section~\ref{sec:model:data} defines the problem and the data, Sect.~\ref{sec:model:background} summarises the
+methods the model builds on, Sect.~\ref{sec:model:arch} describes the architecture, Sect.~\ref{sec:model:training}
+the training, Sect.~\ref{sec:model:eval} the evaluation protocol, and Sect.~\ref{sec:model:results} the results.
+Section~\ref{sec:model:history} summarises the development history, including the approaches that did not work,
+and Sect.~\ref{sec:model:discussion} discusses the limitations.
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/arch_pipeline}}
+  \caption{The four training stages and posterior sampling. Dashed arrows: the weights of a stage initialise the
+  next one. Stage~2's mean cube $\vmu(\ty)$ is frozen after stage~2 and enters stages~3 and~4 both as an input and
+  as the offset around which the residual is generated. Stage~4 was run in three consecutive parts (4a--4c,
+  Sect.~\ref{sec:model:training:stage4}); the final model is stage~4c.}
+  \label{fig:model:pipeline}
+\end{figure}
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Problem and data}
+\label{sec:model:data}
+
+\subsubsection{The inverse problem}
+
+Each training example is one view of one $2.2\,\mathrm{pc}$ box from the STARFORGE \citep{Grudic2021} + POLARIS
+\citep{Reissl2016} dataset described in \datasetref. The box is a cube of $64^3$ cells of
+$0.034\,\mathrm{pc}$; a view projects it along one of the three grid axes onto a map of $64\times64$ pixels. For
+pixel $(i,j)$:
+\begin{itemize}
+  \item the \emph{observation} $\vy_{ij}\in\mathbb{R}^{38}$ is the dust-emission intensity,
+        $\log_{10}(I_\nu/\mathrm{MJy\,sr^{-1}})$, in 38 bands (Table~\ref{tab:model:bands});
+  \item the \emph{target} $\vx_{ij}\in\mathbb{R}^{128}$ is the profile along the sightline,
+        \[\vx_{ij}=(\log_{10}\rho_{ij,0},\dots,\log_{10}\rho_{ij,63},\;T_{ij,0},\dots,T_{ij,63}),\]
+        where $\rho$ is the
+        dust mass density in $\mathrm{g\,cm^{-3}}$ (dust-to-gas mass ratio 0.01), $T$ the POLARIS dust temperature
+        in K, and cell $k=0$ is the cell nearest the observer.
+\end{itemize}
+A map is $\vy\in\mathbb{R}^{64\times64\times38}$ and its cube $\vx\in\mathbb{R}^{64\times64\times128}$. The goal is
+the posterior $p(\vx\mid\vy)$ of the whole cube given the whole map. Neighbouring sightlines pass through the same
+cloud structures, so the posterior of one sightline depends on the observations of its neighbours; a model that
+treats sightlines independently (stage~1) cannot use this information.
+
+Both $\vx$ and $\vy$ are standardised column by column with the mean and standard deviation of all training
+sightlines, $\tx=(\vx-\mathbf{m}_x)/\mathbf{s}_x$ and $\ty=(\vy-\mathbf{m}_y)/\mathbf{s}_y$. The standard deviations
+are on average $0.54\,\mathrm{dex}$ for the density cells and $0.79\,\mathrm{K}$ for the temperature cells. All
+networks work in these standardised units; results are reported in physical units.
+
+\begin{table}[tbp]
+  \centering
+  \caption{The 38 bands used as observations (wavelength in $\mu$m). The 14 bands up to $25\,\mu$m are referred to
+  as mid-infrared (mid-IR), the 24 bands from $53\,\mu$m on as far-infrared/submillimetre (far-IR).}
+  \label{tab:model:bands}
+  \small
+  \begin{tabular}{@{}lp{0.8\textwidth}@{}}
+    \toprule
+    mid-IR (14)  & 3.4, 3.6, 4.5, 4.6, 5.8, 8.0, 8.28, 12.0, 12.13, 14.65, 21.34, 22, 24, 25 \\
+    far-IR (24)  & 53, 60, 63, 65, 70, 89, 90, 100, 140, 154, 160, 214, 250, 350, 460, 500, 550, 690, 849,
+                   870, 945, 1100, 1300, 1380 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Caveats of the observations.} The maps are noise-free, and every band is available for every pixel.
+The mid-IR bands are emitted on the Wien side of the $13$--$16\,\mathrm{K}$ dust spectrum and are extremely faint
+(down to $10^{-108}\,\mathrm{MJy\,sr^{-1}}$ at $3.4\,\mu\mathrm{m}$, Fig.~\ref{fig:model:data}); the radiative
+transfer includes neither stochastic heating of small grains nor scattering, which dominate real mid-IR emission.
+The model nevertheless uses these bands, and an earlier per-sightline study showed that they carry most of the
+information about the near/far ordering of the gas along a sightline (Sect.~\ref{sec:model:history}). All results
+in this section are therefore an upper limit on what is achievable with real observations; see
+Sect.~\ref{sec:model:discussion}.
+
+\subsubsection{Training, validation and test maps}
+\label{sec:model:data:splits}
+
+The dataset is split by cross-snapshot \emph{family} (the same core followed through several snapshots), so that
+no box of a validation or test family has a copy in the training set; families with more than 50 boxes always go to
+the training set (\datasetref). Table~\ref{tab:model:splits} lists the splits. All three views of a box are in the
+same split and are treated as separate maps. All 52 boxes that contain stars belong to training families, so the
+validation and test maps contain only externally heated gas.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Data splits. A map is one view of one box ($64\times64$ sightlines).}
+  \label{tab:model:splits}
+  \small
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    Split & Boxes & Families & Maps & Sightlines \\
+    \midrule
+    training   & 1538 & 207 & 4614 & 18\,898\,944 \\
+    validation &  187 &  58 &  561 &  2\,297\,856 \\
+    test       &  183 &  52 &  549 &  2\,248\,704 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The validation and test maps are used in fixed subsets:
+\begin{description}
+  \item[Model selection (64 validation maps).] During training, the checkpoint with the lowest validation loss is
+        kept. This loss is computed on 64 validation maps from families that do not occur among the 16 comparison
+        maps below (random choice with a fixed seed).
+  \item[Comparison set ``val16'' (16 validation maps).] All comparisons between models during development use the
+        same 16 validation maps (one per family) and, for the posterior statistics, the same 160 random pixels per
+        map (2560 sightlines). Whole-map quantities (texture, emission, shielding) use all $64^2$ sightlines.
+  \item[Test sets ``test16'' and ``test28''.] The test families are taken in a fixed random order. Families 1--8 of
+        that order were used for comparisons in an early phase of the project and are therefore excluded.
+        Families 9--24 (``test16'', one map each) were used once, to evaluate the earlier model I
+        (Sect.~\ref{sec:model:baseline}). Families 25--52 (``test28'') had never been used. The final model was
+        evaluated once on both sets (44 maps, 7040 sightlines for the posterior statistics); no choice was made on
+        them. All 52 test families have now been used.
+\end{description}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/data_example.pdf}\\[2pt]
+  \includegraphics[width=0.6\textwidth]{figures/sed_examples.pdf}
+  \caption{One test map (test16 map 7: box 1036, view 1). Top: the observed intensity in four of the 38 bands.
+  Middle: the line-of-sight totals of the true cube (log column and mass-weighted temperature, Eq.~\ref{eq:model:totals})
+  and the density and temperature of the middle cell ($k=32$). Bottom: the spectra of three sightlines of this map,
+  at the 10th, 50th and 95th percentile of the column; the grey band marks the mid-IR bands, which are unrealistically
+  faint in this noise-free, scattering-free dataset.}
+  \label{fig:model:data}
+\end{figure}
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Methods}
+\label{sec:model:background}
+
+\subsubsection{Conditional diffusion models}
+\label{sec:model:edm}
+
+A diffusion model \citep{Ho2020, Song2021} learns a distribution by learning to remove Gaussian noise of any
+level $\sigma$ from its samples. The model uses the formulation of \citet{Karras2022} (``EDM''). A network
+$D_\theta(\vx+\sigma\boldsymbol\epsilon;\sigma,\vy)$, $\boldsymbol\epsilon\sim\mathcal{N}(0,\mathbf{I})$, is trained to
+return the clean sample $\vx$ given the noisy one, the noise level and the condition $\vy$:
+\begin{equation}
+  \mathcal{L}_\mathrm{EDM} = \mathbb{E}_{\vx,\vy}\;\mathbb{E}_{\ln\sigma\sim\mathcal{N}(P_\mathrm{mean},P_\mathrm{std}^2)}\;
+  \mathbb{E}_{\boldsymbol\epsilon}\;\lambda(\sigma)\,\frac{1}{d}\bigl\Vert D_\theta(\vx+\sigma\boldsymbol\epsilon;\sigma,\vy)-\vx\bigr\Vert^2,
+  \qquad \lambda(\sigma)=\frac{\sigma^2+\sigma_\mathrm{data}^2}{(\sigma\,\sigma_\mathrm{data})^2},
+  \label{eq:model:edm}
+\end{equation}
+with $P_\mathrm{mean}=-1.2$, $P_\mathrm{std}=1.2$ and $\sigma_\mathrm{data}=1$ (the targets are standardised). The
+network $F_\theta$ is wrapped in the EDM preconditioning
+\begin{equation}
+  D_\theta(\vx;\sigma,\vy)=c_\mathrm{skip}(\sigma)\,\vx+c_\mathrm{out}(\sigma)\,F_\theta\bigl(c_\mathrm{in}(\sigma)\,\vx;\;c_\mathrm{noise}(\sigma),\;\vy\bigr),
+  \label{eq:model:precond}
+\end{equation}
+$c_\mathrm{skip}=\sigma_\mathrm{data}^2/(\sigma^2+\sigma_\mathrm{data}^2)$,
+$c_\mathrm{out}=\sigma\sigma_\mathrm{data}/\sqrt{\sigma^2+\sigma_\mathrm{data}^2}$,
+$c_\mathrm{in}=1/\sqrt{\sigma^2+\sigma_\mathrm{data}^2}$ and $c_\mathrm{noise}=\tfrac14\ln\sigma$, which keeps
+the inputs and the regression target of $F_\theta$ at unit scale for every noise level. The optimal denoiser is
+the posterior mean $\mathbb{E}[\vx\mid\vx+\sigma\boldsymbol\epsilon,\vy]$, and its error
+$(\vx_\sigma-D_\theta)/\sigma^2$ is the score of the noised posterior.
+
+\paragraph{Sampling.} A sample of $p(\vx\mid\vy)$ is obtained by integrating the probability-flow ODE
+$\mathrm{d}\vx/\mathrm{d}\sigma=(\vx-D_\theta(\vx;\sigma,\vy))/\sigma$ from pure noise $\vx\sim\mathcal{N}(0,\sigma_\mathrm{max}^2\mathbf{I})$
+down to $\sigma_\mathrm{min}$, with Heun's second-order method on the noise levels
+\begin{equation}
+  \sigma_i=\Bigl(\sigma_\mathrm{max}^{1/\rho}+\tfrac{i}{N-1}\bigl(\sigma_\mathrm{min}^{1/\rho}-\sigma_\mathrm{max}^{1/\rho}\bigr)\Bigr)^{\rho},
+  \quad i=0,\dots,N-1,\qquad \sigma_N=0,
+\end{equation}
+$\sigma_\mathrm{max}=80$, $\sigma_\mathrm{min}=0.002$, $\rho=7$ \citep[][Algorithm 1]{Karras2022}. Evaluation uses
+$N=32$ steps (63 network evaluations per sample); the sampler is deterministic, so all randomness comes from the
+initial noise.
+
+\paragraph{Spatial (joint) diffusion.} When the network couples neighbouring sightlines, all sightlines of a map
+or patch are denoised together and must share the same noise level at every step. During training one $\sigma$ is
+therefore drawn per patch and shared by all its sightlines; drawing $\sigma$ independently per sightline would train
+the spatial layers on noise configurations that never occur during sampling.
+
+\subsubsection{Proper scoring rules and the energy score}
+\label{sec:model:es}
+
+A scoring rule $S(P,\vx)$ rates a predictive distribution $P$ against the realised outcome $\vx$; it is
+\emph{strictly proper} if its expectation is minimised only by the true distribution \citep{Gneiting2007}. The
+energy score
+\begin{equation}
+  \mathrm{ES}(P,\vx)=\mathbb{E}_{X\sim P}\Vert X-\vx\Vert-\tfrac12\,\mathbb{E}_{X,X'\sim P}\Vert X-X'\Vert
+  \label{eq:model:es}
+\end{equation}
+is strictly proper for multivariate outcomes. Its first term rewards samples close to the truth, its second term
+rewards samples that differ from each other; an overconfident (too narrow) and an overdispersed distribution are
+both penalised. With $m$ samples $X^{(1..m)}$ an unbiased estimate is
+$\frac1m\sum_k\Vert X^{(k)}-\vx\Vert-\frac{1}{2m(m-1)}\sum_{k\neq l}\Vert X^{(k)}-X^{(l)}\Vert$. The energy score can be
+minimised directly by gradient descent through a differentiable sampler \citep{Pacchiardi2024}; stage~4 does this
+with the diffusion model's own sampler. Here it is divided by $\sqrt{d}$ ($d$ the dimension) so that it reads
+like an RMSE.
+
+\subsubsection{Regression plus residual diffusion}
+
+Splitting a conditional generative model into a deterministic prediction of the mean and a generative model of the
+residual has been used for image restoration \citep{Whang2022} and atmospheric downscaling \citep{Mardani2025}. The
+regression captures the part of the target that the observations determine, with a simple, stable MSE objective;
+the diffusion model then only has to generate the remaining uncertainty, which has a much smaller amplitude (here
+40\% of the target's standard deviation in density, 17\% in temperature) and is closer to zero-mean.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Model}
+\label{sec:model:arch}
+
+\subsubsection{Design}
+\label{sec:model:design}
+
+The design follows from three observations made during development (Sect.~\ref{sec:model:history}):
+\begin{enumerate}
+  \item A per-sightline diffusion model (stage~1) is well calibrated but has reached the information limit of a
+        single spectrum: no further network trained on its outputs and the same spectrum explains any of its
+        remaining error.
+  \item Adding spatial layers to the per-sightline denoiser and training the result as a diffusion model improves
+        the mean only modestly ($-7.8\%$ RMSE on test maps for the earlier model~I) and makes the posterior strongly
+        overconfident and its single samples noisy.
+  \item A deterministic regression with the same spatial layers plus a three-dimensional block is much more accurate
+        ($-19\%$ vs~I) but returns only a smooth mean, with no uncertainty and no realistic small-scale structure.
+\end{enumerate}
+The model therefore uses the regression for the mean and a diffusion model for the residual, and every new network
+part is added to an already trained network with zero-initialised output layers, so that each stage starts exactly
+where the previous one ended. Table~\ref{tab:model:params} lists the parameters of each part.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Parameters of the final model.}
+  \label{tab:model:params}
+  \small
+  \begin{tabular}{@{}llr@{}}
+    \toprule
+    Part & Introduced in & Parameters \\
+    \midrule
+    condition MLP (38 bands $\to$ 256)                       & stage 1 & 174\,336 \\
+    \quad 128 extra inputs for $\vmu$ (zero-initialised)     & stage 3 & 32\,768 \\
+    noise embedding                                          & stage 1 & 33\,024 \\
+    input/output projections, final LayerNorm                & stage 1 & 265\,344 \\
+    8 FiLM residual blocks (width 1024)                      & stage 1 & 23\,117\,824 \\
+    3 spatial layers (dilations 1, 2, 4)                     & stage 2 & 1\,681\,536 \\
+    whole-map context block                                  & stage 2 & 281\,856 \\
+    3D depth block of the regression (Refine3D)              & stage 2 & 937\,202 \\
+    noise-aware 3D depth block (Refine3DNoise)                & stage 3 & 985\,714 \\
+    \midrule
+    stage-1 network                                          &         & 23\,557\,760 \\
+    stage-2 regression $\vmu(\ty)$ (frozen in stages 3--4)   &         & 26\,458\,354 \\
+    stage-3/4 residual denoiser                              &         & 26\,539\,634 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection{Stage 1: per-sightline diffusion model (SLoS)}
+\label{sec:model:slos}
+
+The stage-1 network $F_\theta(\tx;\sigma,\ty)$ treats every sightline independently
+(Fig.~\ref{fig:model:slos}). It is a residual multilayer perceptron \citep{He2016} of width 1024: an input
+projection $128\to1024$, eight residual blocks and an output projection $1024\to128$ initialised to zero. Each block
+computes
+\begin{equation}
+  \mathbf{h}' = \mathbf{h} + W_2\Bigl[\mathrm{SiLU}\bigl(W_1\,\mathrm{LN}(\mathbf{h})\bigr)\odot(1+\boldsymbol\gamma)+\boldsymbol\beta\Bigr],
+  \qquad (\boldsymbol\gamma,\boldsymbol\beta)=W_\mathrm{FiLM}\,\mathbf{c},
+\end{equation}
+with layer normalisation \citep[LN;][]{Ba2016}, the SiLU activation \citep{Elfwing2018} and feature-wise linear
+modulation \citep[FiLM;][]{Perez2018} by the condition vector $\mathbf{c}$. The condition is the concatenation of an
+embedding of the 38 observed bands (MLP $38\to256\to256\to256$ with ReLU) and an embedding of the noise level
+(128 random Fourier features of $c_\mathrm{noise}$, followed by a two-layer MLP). The network has 23.6\,M
+parameters.
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{0.92\textwidth}{!}{\input{figures/arch_slos}}
+  \caption{Stage-1 network for one sightline, with the EDM preconditioning (Eq.~\ref{eq:model:precond}). The same
+  backbone (blue) is reused in every later stage.}
+  \label{fig:model:slos}
+\end{figure}
+
+\subsubsection{Stage 2: regression of the mean cube}
+\label{sec:model:regression}
+
+Stage~2 turns the stage-1 network into a deterministic predictor of the whole mean cube, $\vmu(\ty)$
+(Fig.~\ref{fig:model:regression}). Three kinds of layers are added, all with a zero-initialised last layer, so that
+at the start of stage~2 the network computes exactly what stage~1 computes:
+\begin{description}
+  \item[2D spatial layers] after residual blocks B2, B4 and B6. Each projects the hidden state of every pixel to 128
+        channels, applies two $3\times3$ convolutions over the map with dilation $d=1$, $2$ and $4$
+        respectively \citep{Yu2016}, and projects back to 1024 channels as a residual update. Together they let a
+        sightline see neighbours up to $\pm14$ pixels away.
+  \item[Whole-map context] after block B6: the hidden states are projected to 128 channels, averaged over all pixels
+        of the map (or patch), passed through a small MLP and added back to every pixel, so that each sightline sees
+        a summary of the whole cloud.
+  \item[3D depth block] (``Refine3D'') on the output. The 128 outputs of all sightlines are reshaped into a cube of
+        two quantities $\times$ 64 cells $\times$ $H\times W$ pixels. Each voxel gets 27 input channels: the two
+        predicted values, a 16-dimensional linear embedding of its pixel's observations (the same for all cells of a
+        sightline), and a 9-dimensional code of its depth $k$ ($\sin$ and $\cos$ of $\pi k2^n/64$ for $n=0..3$ and
+        $k/63$), because depth is not equivalent to the sky axes. A $3^3$ convolution to 64 channels is followed by
+        four residual blocks of two dilated $3^3$ convolutions with group normalisation \citep{Wu2018} and SiLU
+        (dilations 1, 2, 4 and 8, i.e.\ a reach of $\pm30$ voxels along every axis) and a zero-initialised
+        output convolution to two channels, added to the input cube. This is the first part of the model in which a
+        cell sees the cells in front of and behind it together with the neighbouring sightlines.
+\end{description}
+The network is run deterministically: the noisy input is set to zero and the noise level to a fixed
+$\sigma_r=5$, so that at the start of training the output is stage~1's denoised estimate from pure noise, i.e.\ its
+estimate of the posterior mean. All weights are then trained with the mean squared error
+$\Vert\vmu(\ty)-\tx\Vert^2$. After training, $\vmu$ is frozen.
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/arch_regression}}
+  \caption{Stage-2 regression network. Top: the 2D network, i.e.\ the stage-1 backbone (blocks B0--B7) with the new
+  spatial and whole-map layers, applied to all sightlines of a map at once, followed by the 3D depth block. Bottom:
+  the three kinds of new layers. All new layers end in a zero-initialised layer (``zero''), so the network starts
+  as the stage-1 model. GN: group normalisation with 8 groups.}
+  \label{fig:model:regression}
+\end{figure}
+
+\subsubsection{Stage 3: diffusion model of the residual}
+\label{sec:model:residual}
+
+Stage~3 learns the distribution of the residual
+\begin{equation}
+  \vr=(\tx-\vmu(\ty))\oslash\mathbf{r}_\mathrm{std},
+\end{equation}
+where $\vmu$ is computed on whole $64\times64$ maps exactly as at evaluation time, and $\mathbf{r}_\mathrm{std}$ is the
+per-column standard deviation of $\tx-\vmu$ on the training maps (0.22--0.47 for the density cells, mean 0.40, and
+0.14--0.19 for the temperature cells, mean 0.17, in standardised units), so that $\vr$ has unit variance like the
+targets of stage~1.
+
+The denoiser (Fig.~\ref{fig:model:residual}) consists of the stage-2 2D network, initialised with stage~2's weights,
+whose condition is extended from $\ty$ to $[\ty,\vmu]$ (166 inputs per pixel; the 128 new input columns of the
+condition MLP are zero-initialised), followed by a noise-aware 3D depth block (``Refine3DNoise''). The latter is
+built like the stage-2 3D block, but its per-voxel inputs are the denoised residual of the 2D network, the
+preconditioned noisy residual $c_\mathrm{in}\vr_\sigma$, the mean cube $\vmu$, the observation embedding and the depth
+code (33 channels), and every residual block is modulated by the noise level through FiLM (sinusoidal embedding of
+$\tfrac14\ln\sigma$ and a two-layer MLP, zero-initialised modulation). The output convolution is again
+zero-initialised. Stage~3 is trained with the EDM loss (Eq.~\ref{eq:model:edm}) on $\vr$, with one noise level per
+patch. A posterior sample of the cube is
+\begin{equation}
+  \vx=\mathbf{m}_x+\mathbf{s}_x\odot\bigl(\vmu(\ty)+\mathbf{r}_\mathrm{std}\odot\vr\bigr),\qquad \vr\sim p_\theta(\vr\mid\ty,\vmu).
+  \label{eq:model:sample}
+\end{equation}
+
+\begin{figure}[tbp]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/arch_residual}}
+  \caption{Stage-3/4 residual denoiser (top) and the training objectives of stages~3 and~4 (bottom).}
+  \label{fig:model:residual}
+\end{figure}
+
+\subsubsection{Stage 4: fine-tuning with energy scores}
+\label{sec:model:finetune}
+
+The EDM loss trains the denoiser at each noise level separately; it does not directly judge the samples that the
+32-step sampler produces from the trained network. Stage~4 adds two energy scores computed on generated samples. At
+every training step, $m=4$ samples of the residual are drawn for whole patches with a 10-step Heun sampler (same
+algorithm as at evaluation, fewer steps), keeping the gradients of every step; to fit in GPU memory, every network
+call is recomputed in the backward pass instead of stored \citep[gradient checkpointing;][]{Chen2016}, and at most 4096
+sightlines (one $64\times64$ map, or four $32\times32$ patches) are scored per step. The samples are converted to
+cubes, $\vx^{(k)}=\vmu+\mathbf{r}_\mathrm{std}\odot\vr^{(k)}$ (standardised units), and the loss is
+\begin{equation}
+  \mathcal{L}=\mathcal{L}_\mathrm{EDM}
+  + w_\mathrm{ES}\,\frac{1}{n}\sum_{ij}\mathrm{ES}\bigl(\{\vx^{(k)}_{ij}\}_k,\,\tx_{ij}\bigr)
+  + w_\mathrm{tot}\,\frac{1}{n}\sum_{ij}\mathrm{ES}\bigl(\{\mathbf{t}(\vx^{(k)}_{ij})\}_k,\,\mathbf{t}(\tx_{ij})\bigr),
+  \label{eq:model:stage4}
+\end{equation}
+summed over the $n$ scored sightlines, with $w_\mathrm{ES}=1$ and $w_\mathrm{tot}=0.2$. The first energy score
+judges the 128-dimensional profiles. The second judges two line-of-sight totals of every sightline, computed in
+physical units in a differentiable way:
+\begin{equation}
+  t_\mathrm{col}=\log_{10}\sum_{k=0}^{63}\rho_k,\qquad
+  t_T=\frac{\sum_k\rho_k T_k}{\sum_k\rho_k},
+  \label{eq:model:totals}
+\end{equation}
+the logarithm of the column (proportional to the dust column density; computed as a log-sum-exp) and the
+mass-weighted temperature (a softmax-weighted mean), both divided by $0.03$ (dex and K respectively). These totals
+are what the far-IR spectrum constrains most directly; without this term, the residual model's samples reproduce
+them much worse than the samples of model~I (Sect.~\ref{sec:model:results:val}).
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Training}
+\label{sec:model:training}
+
+\subsubsection{Common settings}
+
+All stages use Adam \citep{Kingma2015} with $(\beta_1,\beta_2)=(0.9,0.999)$, no weight decay, gradient-norm clipping
+at 1, a learning rate that rises linearly from 10\% to its peak during a short warm-up and then follows a cosine
+decay \citep{Loshchilov2017}, and an exponential moving average (EMA) of the weights \citep{Polyak1992}, which is used
+for validation, checkpoint selection and sampling. Stages~2--4 train on random patches of $32^2$, $48^2$ or $64^2$
+pixels (about 16\,384 sightlines per step), cut from the training maps and randomly rotated by multiples of $90^\circ$
+and mirrored (the eight symmetries of the square; density and temperature are scalars, so only the pixel grid
+changes). The validation loss is computed with the EMA weights on fixed patches and fixed noise. All training ran on
+one NVIDIA RTX 6000 Ada (48\,GB), with the data loading restricted to 16 CPU cores. Table~\ref{tab:model:hyper}
+lists the settings of each stage and Fig.~\ref{fig:model:training} the training curves.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Training settings. Epochs $\times$ steps per epoch; lr: peak learning rate (backbone / new layers);
+  warm-up in epochs; the cosine decay ends at the given minimum. Wall-clock times for the 30 Nov -- 1 Dec 2026 runs.}
+  \label{tab:model:hyper}
+  \small
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lllllll@{}}
+    \toprule
+     & 1: SLoS & 2: regression & 3: residual & 4a & 4b & 4c \\
+    \midrule
+    initialised from    & random & stage 1 (EMA) & stage 2 (2D) & stage 3 & 4a & 4b \\
+    loss                & EDM & MSE & EDM & \multicolumn{3}{c}{EDM $+$ ES $+$ $0.2$ totals ES} \\
+    batch               & 4096 sightl. & $\sim$16k sightl. & $\sim$16k sightl. & \multicolumn{3}{c}{$\sim$16k sightl.; ES on $\le4096$} \\
+    epochs $\times$ steps & $150\times2048$ & $150\times256$ & $80\times256$ & $12\times64$ & $16\times64$ & $12\times64$ \\
+    lr                  & $2\times10^{-4}$ & $5\times10^{-5}$ / $2\times10^{-4}$ & $5\times10^{-5}$ / $2\times10^{-4}$ & \multicolumn{3}{c}{$3\times10^{-5}$ / $1\times10^{-4}$} \\
+    warm-up; min.\ lr   & 5; $10^{-6}$ & 2; $10^{-7}$ & 2; $10^{-7}$ & \multicolumn{3}{c}{1; $10^{-7}$ (restarted for each part)} \\
+    EMA decay           & 0.9999 & 0.999 & 0.999 & 0.999 & 0.999 & 0.99 \\
+    selection           & best val.\ loss & best val.\ MSE & final & final & final & final \\
+    epochs run          & 142 (early stop) & 150 & 80 & 12 & 16 & 12 \\
+    wall-clock          & 2.8\,h & 5.4\,h & 3.0\,h & 2.5\,h & 3.3\,h & 2.5\,h \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/training_curves.pdf}
+  \caption{Training curves. (a) Stage~1: EDM loss of training batches and of 32\,768 validation sightlines (EMA
+  weights). (b) Stage~2: RMSE of the mean cube on the 64 model-selection maps. (c) Stage~3: EDM loss of the residual
+  model. (d) Stage~4: RMSE of the sample-median line-of-sight totals on one fixed validation map, monitored after
+  every epoch of the three fine-tuning parts 4a, 4b and 4c.}
+  \label{fig:model:training}
+\end{figure}
+
+\subsubsection{Stages 1--3}
+
+\paragraph{Stage 1} is trained on all 18.9\,M training sightlines, which are kept on the GPU (11.7\,GiB), in random
+batches of 4096; the validation loss is the EDM loss of 32\,768 sightlines from the validation split. Training stops
+when the validation loss has not improved by $10^{-4}$ for 25 epochs. It stopped after epoch 141 with the best
+checkpoint at epoch 116 (validation loss 0.1632), the same value as an earlier, independently trained per-sightline
+model with the same settings.
+
+\paragraph{Stage 2} starts from the stage-1 EMA weights. The pretrained backbone (23.6\,M parameters) uses a
+learning rate of $5\times10^{-5}$ and the 2.9\,M new parameters $2\times10^{-4}$. The RMSE on the model-selection
+maps falls from $0.385\,\mathrm{dex}$ / $0.315\,\mathrm{K}$ after the first epoch to $0.254$ / $0.164$ at the end
+(Fig.~\ref{fig:model:training}b); the best checkpoint (epoch 147) has a whole-cube RMSE on the 16 comparison maps of
+$0.2352\,\mathrm{dex}$ [95\% bootstrap interval over maps $0.213$--$0.258$] and $0.1496\,\mathrm{K}$
+[$0.132$--$0.169$].
+
+\paragraph{Stage 3} computes $\vmu$ for all 4614 training and 561 validation maps once (whole maps, 3.4 and
+0.4\,min) and trains the residual denoiser with the 2D network at $5\times10^{-5}$ and the new 3D block at
+$2\times10^{-4}$. The validation EDM loss falls from 2.04 to 0.233 (Fig.~\ref{fig:model:training}c).
+
+\subsubsection{Stage 4 and the fine-tuning schedule}
+\label{sec:model:training:stage4}
+
+Each stage-4 step draws $4\times10$ differentiable sampler steps, so a step is about 40 times more expensive than a
+stage-3 step ($\sim$11\,s; 12\,min per 64-step epoch); the peak GPU memory is about 39\,GB. Stage~4 was run in three
+consecutive parts, each continuing from the final weights of the previous one with a new warm-up and cosine schedule:
+\begin{description}
+  \item[4a] 12 epochs from stage~3.
+  \item[4b] 16 more epochs (same settings), because the line-of-sight totals were still improving at a constant
+        rate when the schedule of 4a ended (Fig.~\ref{fig:model:training}d).
+  \item[4c] 12 more epochs with a faster EMA (decay 0.99 instead of 0.999). With decay 0.999 the EMA averages over
+        $\sim$1000 steps, about the length of a whole part, so the evaluated weights lag behind the trained ones; the
+        faster EMA tested whether this lag limited the improvement.
+\end{description}
+The totals improved steadily through all three parts. The faster EMA made the improvement per epoch only slightly
+larger (column $0.0007$ vs $0.0006\,\mathrm{dex}$ per epoch in the monitor of Fig.~\ref{fig:model:training}d), so
+the lag was not the main limitation; the gain came from the additional training. In total, stage~4 ran for 40 epochs
+(2560 steps). Stage~4c is the final model.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Evaluation}
+\label{sec:model:eval}
+
+\subsubsection{The baseline: model I}
+\label{sec:model:baseline}
+
+The reference for all comparisons is model~I, the best model of the previous phase of this project. It consists of a
+per-sightline diffusion model (equivalent to stage~1), the same three dilated 2D spatial layers (trained for 30
+epochs with the backbone frozen, with the denoising loss and a diversity penalty) and a 12-epoch energy-score
+fine-tuning (weight 1, 4 samples, 10 steps). It is a joint diffusion model of the whole cube, without regression,
+residual or 3D block. On test16, I is $7.8\%$ more accurate than the per-sightline model
+($0.316$ vs $0.338\,\mathrm{dex}$, $0.217$ vs $0.243\,\mathrm{K}$).
+
+Both models compared in this section are models of this project; they differ in what is diffused. Model~I diffuses
+the cube itself and is called the \emph{direct diffusion} model (I) in the figures. The final model (stage~4c)
+diffuses only the residual around the regression mean $\vmu$ and is called the \emph{residual diffusion} model.
+
+\subsubsection{Sampling}
+
+Every model is sampled with the same 32-step Heun sampler on whole $64\times64$ maps (all sightlines jointly), 128
+draws per map, with the same random seeds. Posterior statistics use the draws at the 160 fixed pixels per map
+(Sect.~\ref{sec:model:data:splits}); the whole-map quantities use the posterior mean and one draw of every map. For
+the final model, 16 maps $\times$ 128 draws take about 1.5\,h on the GPU.
+
+\subsubsection{Metrics}
+\label{sec:model:metrics}
+
+All metrics are computed separately for density (64 cells) and temperature (64 cells), in physical units
+($\mathrm{dex}$ and K), over all cells of all evaluated sightlines.
+\begin{description}
+  \item[RMSE] of the posterior mean (mean of the 128 draws) against the truth.
+  \item[Change vs I] $\sqrt{\sum_\mathrm{maps}\mathrm{MSE}_\mathrm{model}/\sum_\mathrm{maps}\mathrm{MSE}_\mathrm{I}}-1$
+        (density and temperature together for ``overall''), with a 95\% bootstrap interval over maps (5000
+        resamples), and the number of maps on which the model's MSE is lower.
+  \item[Coverage] fraction of true values inside the central $p$ interval of the draws (quantiles $\frac{1-p}{2}$
+        and $\frac{1+p}{2}$), for $p=0.05,0.10,\dots,0.95$ and $0.68$; the \emph{calibration error} is the mean
+        $|\mathrm{coverage}-p|$ over these levels; the \emph{68\% half-width} is the median half-width of the 68\%
+        interval.
+  \item[Recalibration factor $s$] Draws are widened around their mean, $x\to\bar{x}+s(x-\bar{x})$, with $s$ chosen
+        (by bisection) such that the 68\% coverage equals 0.68. On the validation maps, $s$ is a measure of
+        overconfidence ($s>1$: too narrow). For the test evaluation, $s$ is fitted on val16 and applied unchanged to
+        the test maps.
+  \item[Line-of-sight totals] $t_\mathrm{col}$ and $t_T$ (Eq.~\ref{eq:model:totals}) of every draw; RMSE of their
+        median over the draws against the truth.
+  \item[Texture] For every map and cell index $k$, the radially averaged 2D power spectrum $P(\kappa)$ of the
+        $64\times64$ layer of one draw (or of the posterior mean) is compared with that of the true layer:
+        $\langle|\log_{10}P_\mathrm{model}(\kappa)/P_\mathrm{true}(\kappa)|\rangle$ over the wavenumbers
+        $\kappa=1..31$, layers and maps. 0 means the same spatial texture as the truth; a too-smooth map has too
+        little power at high $\kappa$, a too-noisy one too much.
+  \item[Emission consistency] For every cube, the emission of an optically thin model,
+        $I_b=C_b\sum_k\rho_kB_{\nu_b}(T_k)$, is compared with the observed intensity in each band $b$; $C_b$ is fitted
+        once on the true cubes. Reported is the RMS of $\log_{10}I_b^\mathrm{model}-\log_{10}I_b^\mathrm{obs}$ over
+        the mid-IR and the far-IR bands. The true cubes do not reach zero because the thin model ignores optical
+        depth and the full radiative transfer; a model cube that reaches the truth's value reproduces the
+        observations as well as this check can tell. The mid-IR part is set by the few hottest cells of a sightline
+        and ignores scattering; it is reported but not used to judge the models.
+  \item[Shielding] A gradient-boosting regression of $T$ on the local density and the dust columns from each cell to
+        the six faces of the box is fitted on the true cubes of half of the maps; on the other half, the RMS of
+        $T-f(\text{features})$ is computed for the true cubes and for the model cubes. Model cubes whose
+        temperatures are inconsistent with where their dense gas is have a larger value than the truth.
+\end{description}
+
+\paragraph{Why the posterior mean.} A diffusion model returns samples, not a point estimate, but the mean of many
+samples is a Monte Carlo estimate of the posterior mean $\mathbb{E}[\vx\mid\vy]$, the estimate with the smallest
+expected squared error. Reporting the RMSE of the sample mean, together with the spread and calibration of the
+samples, is common practice for diffusion models applied to inverse problems and for ensemble forecasts
+\citep[e.g.][]{Whang2022,Mardani2025}. The posterior mean is, however, not a plausible cube: it averages over the
+small-scale structures that the observations cannot fix and is therefore too smooth (Fig.~\ref{fig:model:power}),
+and a function of the mean (such as a line-of-sight total) is not the mean of that function. A single estimate
+cannot be both as accurate as possible and as realistic as a sample \citep{Blau2018}. The two roles are therefore
+measured separately: accuracy with the posterior mean, and realism with single draws (texture, totals, emission
+consistency, shielding). The posterior mean also adds little beyond the regression: for the residual diffusion model
+it lies within about $1\%$ of $\vmu$ (Sect.~\ref{sec:model:results:val}). The value of the diffusion stages is in the
+samples, their uncertainty and their small-scale structure, not in a better mean.
+
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Results}
+\label{sec:model:results}
+
+\subsubsection{Validation: what each stage contributes}
+\label{sec:model:results:val}
+
+Table~\ref{tab:model:val16} and Fig.~\ref{fig:model:val16} compare the stages on val16 with model~I and with
+ResES3D\_tot, the model of the same architecture obtained in the development repository by a longer chain of
+experiments (Sect.~\ref{sec:model:history}).
+
+\begin{table}[tbp]
+  \centering
+  \caption{Comparison on the 16 validation maps (2560 sightlines, 128 draws each; texture on whole maps). Raw
+  coverage and $s$ are computed on these maps. Totals: RMSE of the sample-median column (dex) and mass-weighted
+  temperature (K).}
+  \label{tab:model:val16}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+     & I & ResES3D\_tot & stage 3 & stage 4a & stage 4b & stage 4c \\
+    \midrule
+    RMSE change vs I       & --- & $-20.0\%$ & $-23.0\%$ & $-22.3\%$ & $-22.0\%$ & $-21.8\%$ \\
+    \quad 95\% interval    &     & $[-24.2,-15.8]$ & $[-28.1,-18.4]$ & $[-27.3,-17.7]$ & $[-26.8,-17.6]$ & $[-26.6,-17.4]$ \\
+    density RMSE [dex]     & 0.291 & 0.242 & 0.234 & 0.235 & 0.236 & 0.236 \\
+    temperature RMSE [K]   & 0.208 & 0.153 & 0.146 & 0.148 & 0.149 & 0.150 \\
+    68\% coverage dens./temp. & 0.53/0.55 & 0.55/0.49 & 0.54/0.53 & 0.57/0.51 & 0.61/0.52 & 0.60/0.51 \\
+    calib.\ error dens./temp. & 0.106/0.095 & 0.096/0.138 & 0.099/0.110 & 0.081/0.122 & 0.054/0.114 & 0.061/0.121 \\
+    $s$ dens./temp.        & 1.39/1.30 & 1.35/1.54 & 1.37/1.43 & 1.29/1.47 & 1.19/1.43 & 1.21/1.47 \\
+    68\% half-width [dex]/[K] & 0.154/0.091 & 0.120/0.050 & 0.117/0.054 & 0.122/0.052 & 0.134/0.055 & 0.131/0.054 \\
+    column RMSE [dex]      & 0.0118 & 0.0167 & 0.0412 & 0.0248 & 0.0203 & 0.0159 \\
+    mass-weighted $T$ [K]  & 0.0072 & 0.0241 & 0.0873 & 0.0534 & 0.0378 & 0.0263 \\
+    texture, one draw d./T & 0.62/0.74 & 0.18/0.12 & 0.13/0.10 & 0.13/0.10 & 0.16/0.11 & 0.16/0.13 \\
+    emission one draw, far-IR [dex] & --- & 0.028 & --- & 0.038 & 0.031 & 0.028 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/val16_progression.pdf}
+  \caption{The comparison of Table~\ref{tab:model:val16}: (a) RMSE change of the posterior mean relative to model~I
+  with 95\% bootstrap intervals over the 16 maps; (b) RMSE of the sample-median line-of-sight totals; (c) texture
+  error of a single draw (power-spectrum mismatch, 0 = perfect); (d) raw 68\% coverage (dashed: nominal 0.68).}
+  \label{fig:model:val16}
+\end{figure}
+
+\paragraph{Accuracy.} The regression mean alone (stage~2) already reaches $0.235\,\mathrm{dex}$ and
+$0.150\,\mathrm{K}$ on whole cubes. Stage~3 adds the uncertainty and realistic single draws at no cost in accuracy
+($-23.0\%$ vs~I); the posterior mean of the residual model is within $1\%$ of $\vmu$. Stage~4 changes the accuracy
+by less than one point ($-21.8\%$ after 4c), well inside the bootstrap intervals. All stages are better than~I on
+all 16 maps.
+
+\paragraph{Sightline totals.} The residual model trained with the EDM loss alone (stage~3) reproduces the column
+and the mass-weighted temperature of a sightline 3.5 and 12 times worse than~I. Stage~4 reduces these errors by a
+factor of 2.6 and 3.3 (to $0.016\,\mathrm{dex}$ and $0.026\,\mathrm{K}$), to the level of ResES3D\_tot, while I
+remains better. The improvement also brings the far-IR emission of single draws to the accuracy of the thin model
+itself (0.028\,dex).
+
+\paragraph{Calibration and texture.} Stage~4 improves the density calibration (calibration error $0.099\to0.061$,
+$s$ $1.37\to1.21$) and leaves the temperature calibration essentially unchanged. The single-draw texture error rises
+slightly from $0.13/0.10$ to $0.16/0.13$ during stage~4 but stays far below I's ($0.62/0.74$), whose draws are much
+too noisy on small scales. All models remain overconfident (raw 68\% coverage 0.49--0.61), which the
+recalibration factor $s$ corrects (Sect.~\ref{sec:model:results:test}).
+
+\subsubsection{Test results}
+\label{sec:model:results:test}
+
+Table~\ref{tab:model:test} gives the result of the single evaluation of the final model (stage~4c) and of~I on the
+44 test maps; the recalibration factors were fitted on val16.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Test results of the final model and of model~I. Coverage, calibration error and half-width after widening
+  by the factor $s$ fitted on val16 (raw coverage in brackets). Texture of one draw on whole maps.}
+  \label{tab:model:test}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+     & \multicolumn{2}{c}{test16 (families 9--24)} & \multicolumn{2}{c}{test28 (families 25--52)} & \multicolumn{2}{c}{all 44 maps} \\
+     & I & final & I & final & I & final \\
+    \midrule
+    RMSE change vs I         & --- & $-20.6\%$ & --- & $-27.1\%$ & --- & $\mathbf{-24.5\%}$ \\
+    \quad 95\% interval; maps better & & $[-24.6,-16.6]$; 16/16 & & $[-30.9,-23.0]$; 28/28 & & $[-27.6,-21.5]$; 44/44 \\
+    density RMSE [dex]       & 0.316 & 0.255 & 0.298 & 0.224 & 0.305 & 0.236 \\
+    temperature RMSE [K]     & 0.217 & 0.167 & 0.212 & 0.145 & 0.214 & 0.153 \\
+    $s$ (val16) dens./temp.  & 1.39/1.30 & 1.21/1.47 & 1.39/1.30 & 1.21/1.47 & 1.39/1.30 & 1.21/1.47 \\
+    68\% cov.\ density       & 0.657 (0.51) & 0.666 (0.58) & 0.673 (0.53) & 0.716 (0.64) & 0.668 (0.52) & 0.698 (0.62) \\
+    68\% cov.\ temperature   & 0.660 (0.53) & 0.665 (0.50) & 0.667 (0.53) & 0.705 (0.54) & 0.664 (0.53) & 0.690 (0.52) \\
+    calib.\ error d./T       & 0.018/0.016 & 0.012/0.014 & 0.005/0.012 & 0.033/0.025 & 0.009/0.013 & 0.022/0.018 \\
+    68\% half-width [dex]/[K] & 0.228/0.119 & 0.172/0.081 & 0.211/0.114 & 0.162/0.077 & 0.217/0.116 & 0.166/0.078 \\
+    column RMSE [dex]        & 0.0119 & 0.0188 & 0.0118 & 0.0177 & 0.0118 & 0.0181 \\
+    mass-weighted $T$ [K]    & 0.0076 & 0.0274 & 0.0075 & 0.0274 & 0.0075 & 0.0274 \\
+    texture one draw d./T    & 0.54/0.71 & 0.14/0.13 & 0.60/0.72 & 0.16/0.13 & & \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\paragraph{Accuracy.} On the test maps the final model is $24.5\%$ [$21.5$--$27.6\%$] more accurate than I, in
+density ($-22.7\%$) and temperature ($-28.3\%$), and on every one of the 44 maps. The gain is larger than on val16
+($-21.8\%$), so the choices made on the validation maps did not overfit them. The test28 maps happen to be easier for
+both models than test16. Figure~\ref{fig:model:posterior} shows all posterior samples against the truth: I's samples
+flatten towards the mean at both ends of the density range, i.e.\ I underestimates the densest and overestimates
+the most diffuse gas, while the final model's sample median follows the one-to-one line down to the most diffuse
+cells and its spread is much smaller.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/posterior_vs_truth_test.pdf}
+  \caption{All posterior samples (128 per cell) against the true value on the 44 test maps (7040 sightlines
+  $\times$ 64 cells), as sampled (no recalibration). Colour: number of samples per bin; white: median and 16th/84th
+  percentile of the samples in each bin of the true value; red: one-to-one line.}
+  \label{fig:model:posterior}
+\end{figure}
+
+\paragraph{Calibration.} After widening by the factor fitted on val16, the final model covers the truth in 69.8\%
+(density) and 69.0\% (temperature) of the cases at the 68\% level, and its calibration error over all levels is
+0.022/0.018 (Fig.~\ref{fig:model:calibration}): the validation-fitted factor transfers to the test maps and is
+slightly generous. Its recalibrated 68\% intervals are 24\% (density) and 33\% (temperature) narrower than I's.
+Without recalibration both models are overconfident; the final model less so in density (raw coverage 0.62 vs 0.52).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/calibration_test.pdf}
+  \caption{Coverage of the central credible intervals on the 44 test maps against their nominal credibility, raw
+  (dashed) and after widening the draws by the factor $s$ fitted on val16 (solid). A perfectly calibrated model
+  lies on the diagonal.}
+  \label{fig:model:calibration}
+\end{figure}
+
+\paragraph{Depth dependence.} Figure~\ref{fig:model:depth} resolves the error by position along the sightline. Both
+models are most accurate in the cells near the two faces of the box and least accurate in the middle, where the gas
+is furthest from the observer's side and from the illuminated faces. The final model improves every depth; its
+recalibrated coverage is close to 0.68 at all depths, whereas I is overconfident in the middle and underconfident
+near the faces.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/depth_dependence_test.pdf}
+  \caption{RMSE of the posterior mean (top) and 68\% coverage after recalibration (bottom) as a function of the cell
+  index along the sightline, on the 44 test maps.}
+  \label{fig:model:depth}
+\end{figure}
+
+\paragraph{Single sightlines and maps.} Figure~\ref{fig:model:profiles} shows the posteriors of three sightlines,
+Fig.~\ref{fig:model:slices} four depth layers of one test map. The final model's posterior mean is sharper than I's
+and close to $\vmu$; its single draws have spatially coherent structure, while I's draws are dominated by
+pixel-to-pixel noise. Both models miss structure that the observations do not constrain, such as the density dip in
+the middle sightline of Fig.~\ref{fig:model:profiles}, and in such cases the posterior band of the final model is
+not always wide enough to include the truth. Figure~\ref{fig:model:power} quantifies the texture: the final model's
+single draws have the true power spectrum to within a factor 1.3 at all scales, while I's draws have up to 20 (density)
+and 40 (temperature) times too much power on the smallest scales. Posterior means are, as expected, too smooth.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/example_profiles_test.pdf}
+  \caption{Posteriors of three test sightlines at the 15th, 60th and 97th percentile of the column: density (top)
+  and temperature (bottom) along the sightline. Lines: median of the draws; bands: 16th--84th percentile; black:
+  truth.}
+  \label{fig:model:profiles}
+\end{figure}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/cube_slices_density.pdf}\\[4pt]
+  \includegraphics[width=\textwidth]{figures/cube_slices_temperature.pdf}
+  \caption{Four depth layers (cells 6, 22, 38, 54) of the test map of Fig.~\ref{fig:model:data}, the map with the
+  median improvement over~I among the test16 maps (whole-map RMSE ratio 0.78). Columns: truth, stage-2 mean
+  $\vmu$, final model (posterior mean of 128 draws and one draw), model~I (posterior mean and one draw). Top:
+  density, bottom: temperature; each quantity uses one colour scale.}
+  \label{fig:model:slices}
+\end{figure}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/power_spectra_test.pdf}
+  \caption{Ratio of the radially averaged power spectrum of the model layers to that of the true layers, averaged
+  over all 64 layers and the 44 test maps. 1 = the true spatial texture.}
+  \label{fig:model:power}
+\end{figure}
+
+\paragraph{Sightline totals and physical consistency.} I's samples reproduce the column and the mass-weighted
+temperature of a sightline better than the final model's ($0.012$ vs $0.018\,\mathrm{dex}$, $0.008$ vs
+$0.027\,\mathrm{K}$; Fig.~\ref{fig:model:totals}). The final model's errors are still small: $0.018\,\mathrm{dex}$
+is $4\%$ in column. Its single draws reproduce the far-IR emission to the accuracy of the thin model
+(Fig.~\ref{fig:model:emission}; $0.028$ vs $0.024$--$0.026\,\mathrm{dex}$ for the true cubes). In the mid-IR they are
+$\sim$0.02\,dex worse than the true cubes and I's draws, which reach the truth's value; because the mid-IR emission
+of cold dust is set by the few hottest cells of a sightline, this corresponds to temperature errors of only a few
+hundredths of a kelvin in those cells, and the thin model ignores the scattering that dominates real mid-IR
+emission. Posterior means reproduce the emission worse than single draws (far-IR 0.056--0.060\,dex), because
+averaging cubes does not average their emission. In the shielding check, the final model's single draws are as
+consistent as the true cubes (RMS residual $0.149$ and $0.140\,\mathrm{K}$ vs $0.143$ and $0.135\,\mathrm{K}$ for the
+truth on test16 and test28), while I's draws are not ($0.189$, $0.180\,\mathrm{K}$).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/totals_test.pdf}
+  \caption{Error of the sample-median line-of-sight totals for every test sightline: column (left) and mass-weighted
+  temperature (right).}
+  \label{fig:model:totals}
+\end{figure}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/emission_consistency_test.pdf}
+  \caption{Emission consistency per band on the 44 test maps: RMS difference between the optically thin emission of
+  a cube and the observed intensity. Black: true cubes, i.e.\ the accuracy of the thin model itself. The grey band
+  marks the mid-IR, where the check is unreliable (scattering and small-grain heating are not modelled).}
+  \label{fig:model:emission}
+\end{figure}
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{How close is the model to the information limit?}
+\label{sec:model:limit}
+
+The observations do not determine the cubes uniquely, so the accuracy of any model is bounded by what the maps
+contain. This section collects the evidence on how close the final model is to that bound. All numbers are for the
+16 validation maps (val16); the code is in \texttt{tools/emulator.py} and \texttt{tools/tta\_mu.py}, the outputs in
+\texttt{output/emulator/} and \texttt{output/tta/}.
+
+\paragraph{Averaging over rotations.} A cheap check of how much accuracy is left in the regression itself: $\vmu$
+is predicted for the eight rotations and mirror images of each validation map, transformed back, and averaged. This
+lowers the RMSE of $\vmu$ on val16 by $1.2\%$ in density and $1.5\%$ in temperature (14 of 16 maps better; whole maps
+$1.1\%$ and $1.6\%$), and for the magnetic-field regression by $4.6\%$ in the median orientation error and $2.4\%$
+in $\log_{10}|B|$. The gain is real but small, as expected for a regression that is already close to the best
+estimate the data allow. It has not yet been propagated through stages 3--4.
+
+\paragraph{A learned forward model.} The optically thin check of Sect.~\ref{sec:model:metrics} is too crude to decide whether
+model cubes are less consistent with the observations than the true cubes: its own error for the true cubes
+(0.024--0.026\,dex in the far-IR on the test maps) is about as large as the difference. The forward direction, from a
+cube to its emission, is well posed, so it can be learned instead. An emulator (residual MLP, width 1024, six blocks,
+$128\to38$ standardised values per sightline) was trained on the 18.9\,M training sightlines for 40\,000 steps of
+8192 sightlines (20\,min). Its held-out error is 0.023\,dex in the far-IR and 0.027\,dex in the mid-IR (at most
+0.040\,dex in a single band), barely better than the thin model in the far-IR: the 64-cell profile of a sightline
+does not determine its emission more precisely than this, presumably because of structure below the cell size.
+
+For every model, the emulator is applied to the true cube and to each of the 128 draws at the 160 comparison pixels of
+the 16 validation maps, and its prediction is compared with the observed intensities. If the observations could tell
+the draws from the truth, the truth would fit them better than the draws. Table~\ref{tab:model:limit} gives the RMS misfit
+and the rank of the truth among the draws (the fraction of draws that fit better than the truth): 0.5 means that the
+truth is indistinguishable from a draw, 0 that the truth always fits best.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Consistency of the draws with the observations, measured with the learned forward model on the 16
+  validation maps (160 pixels per map, 128 draws). Misfit: RMS over sightlines and bands of
+  emulator$(\mathbf{x})-\log_{10}I_\mathrm{obs}$; the value for the true cubes is the emulator's own error. Rank:
+  fraction of the draws that fit better than the truth, averaged over sightlines (0.5: indistinguishable).}
+  \label{tab:model:limit}
+  \small
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+     & \multicolumn{3}{c}{far-IR (24 bands)} & \multicolumn{2}{c}{mid-IR (14 bands)} \\
+    \cmidrule(lr){2-4}\cmidrule(l){5-6}
+     & misfit, truth [dex] & misfit, draws [dex] & rank of truth & misfit, draws [dex] & rank of truth \\
+    \midrule
+    residual diffusion, stage 3   & 0.023 & 0.052 & 0.26 & 0.042 & 0.25 \\
+    residual diffusion, stage 4c  & 0.023 & 0.029 & 0.42 & 0.046 & 0.23 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\paragraph{Interpretation.} Three findings together describe how close the models are to the information limit of
+the maps.
+\begin{enumerate}
+  \item \textbf{Accuracy is set by the regression.} The posterior means of all residual models, diffusion and
+        free-form flows alike, lie within about $1\%$ of $\vmu$, and residual models of very different quality as
+        samplers have the same RMSE. A better generator of the residual cannot improve the mean; only a better $\vmu$
+        or more information can.
+  \item \textbf{In the far-IR, the final draws are nearly as consistent with the observations as the truth.} The
+        rank of the truth is 0.42 for stage~4c, close to the 0.5 of indistinguishable cubes, and the energy-score
+        fine-tuning moved it there from 0.26 (stage~3). The remaining gap (draws 0.029 vs truth 0.023\,dex) is of
+        the order of the emulator's own error, so a guidance of the samples towards the far-IR observations could
+        gain little.
+  \item \textbf{The far-IR emission is nearly degenerate in the cube.} The direct per-sightline flow, whose posterior
+        mean is $92\%$ less accurate than that of residual diffusion, produces draws that fit the far-IR observations
+        as well as the true cubes do (rank 0.59, misfit 0.019\,dex). Cubes that differ by about 0.4\,dex per cell
+        thus produce the same far-IR emission to within the emulator's precision; this is the degeneracy that
+        limits the per-cell accuracy, and it is also why emission consistency alone is not a measure of accuracy.
+\end{enumerate}
+The mid-IR is different: there the truth fits clearly better than the draws (rank 0.23 for stage~4c), so the mid-IR
+bands of this data set contain information on the hottest cells of a sightline that the model does not fully use.
+That information is, however, an artefact of the idealised data: the mid-IR emission is computed without scattering,
+which dominates real mid-IR observations, so it is deliberately not used as a training target.
+
+\paragraph{Caveats.} The test is limited by the emulator, whose error (0.023\,dex) is as large as the effects
+measured, and the emulator was trained on true cubes only, so it may be less accurate for unusual model cubes (which
+lowers their rank) and more accurate for very smooth, typical ones (which raises it). The rank is therefore a
+qualitative rather than an exact measure. It is computed on validation maps only.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Development history}
+\label{sec:model:history}
+
+The final architecture is the result of a sequence of experiments, carried out in the development repository
+(\texttt{Diffusion\_3D}) and then retrained from scratch in a clean repository (\texttt{Diffusion\_3D\_new}) as the
+shortened four-stage chain described above. Table~\ref{tab:model:history} summarises the steps that shaped it;
+unless stated otherwise, numbers are RMSE changes on val16 relative to~I.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Main steps of the development. ``per-sightline'' numbers come from an earlier evaluation on random test
+  sightlines and are not directly comparable with the val16 numbers.}
+  \label{tab:model:history}
+  \small
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.31\textwidth}>{\raggedright\arraybackslash}p{0.64\textwidth}@{}}
+    \toprule
+    Experiment & Result \\
+    \midrule
+    per-sightline model, 24 far-IR bands $\to$ all 38 bands &
+      density $0.391\to0.313\,\mathrm{dex}$, temperature $0.378\to0.229\,\mathrm{K}$ (per-sightline); the mid-IR
+      bands break the near/far ambiguity (error of the antisymmetric part of the profile $0.300\to0.227$) \\
+    per-sightline variants: 1D convolutional network along the sightline, sightline-reversal augmentation,
+    column+fraction parametrisation &
+      identical to the MLP within $0.3\%$; a network trained on the model's posterior mean, spread and the spectrum
+      explains none of its residual error: single-sightline information limit \\
+    2D spatial layers grafted onto the per-sightline model, trained as a joint diffusion model &
+      validation loss $-25$ to $-38\%$ but whole-map accuracy gain only a few per cent, strongly overconfident
+      (68\% coverage 0.40--0.55); a noise-dependent gate on the spatial layers made calibration worse
+      (calibration error $0.064\to0.103$) \\
+    multi-scale dilations, random patch sizes, frozen backbone (F); $+$ energy score (I) &
+      F: $-7.3\%$ vs per-sightline; I: $-8.9\%$ (8 early test maps), $-7.8\%$ on test16; longer fine-tuning of I
+      or a layer-wise energy score: $<0.5\%$ \\
+    shielding physics loss on I (T vs columns to the box faces) &
+      samples obey shielding better, but RMSE $+0.9$--$1.8\%$, coverage $0.53\to0.40$--$0.43$: the model satisfies
+      the penalty by making samples smoother, not by placing the gas better \\
+    regression of the mean with the 2D layers and whole-map context (R) &
+      large gain of the mean; $+$ 3D depth block (R3D): $-16.2\%$; longer (R3D\_long): $-19.1\%$ \\
+    residual diffusion around R without 3D block (Res\_I, ResES\_L) &
+      $-7$ to $-9.5\%$; single-draw texture $0.62\to0.25$; but totals 2--6 times worse than I; an emission-consistency
+      loss helped only partly \\
+    residual diffusion with noise-aware 3D block (Res3D); $+$ energy score (ResES3D); $+$ totals term (ResES3D\_tot) &
+      $-19.9\%$, $-20.3\%$, $-20.0\%$; totals: column $0.027\to0.023\to0.017\,\mathrm{dex}$, mass-weighted $T$
+      $0.044\to0.038\to0.024\,\mathrm{K}$; doubling the totals weight (0.4) improved the totals further but made
+      single draws noisier (texture $0.18\to0.26$) \\
+    post-hoc correction of the totals with a separate CNN &
+      column-only shift helps the far-IR, a uniform temperature shift destroys the mid-IR emission (0.26\,dex); not
+      adopted \\
+    clean retraining, shortened chain (this section) &
+      stage~4c: $-21.8\%$ (val16), $-24.5\%$ (test, 44 maps), totals at the level of ResES3D\_tot \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Two general lessons emerged. First, the validation loss of a diffusion model on patches was a poor guide to the
+quality of whole-map samples: several spatial variants with a much lower validation loss were no more accurate and
+much worse calibrated. All comparisons were therefore made on whole-map samples of fixed validation maps. Second,
+losses that act on generated samples (energy scores) were more effective than losses on the denoiser output for
+everything that concerns the samples as a whole (spread, totals), but each such term trades against the others
+(e.g.\ totals against texture), so their weights were kept small.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Discussion and limitations}
+\label{sec:model:discussion}
+
+\paragraph{Idealised observations.} The maps are noise-free, cover all 38 bands at the same resolution, and the
+mid-IR bands are unrealistically faint and computed without scattering or stochastic heating. The model relies on
+these bands for the ordering of the gas along the sightline, so its accuracy is an upper limit. The most important
+next step is to train with realistic noise and a realistic band set (for example only the far-IR bands, or the bands
+of a specific survey), which the pipeline supports through its data configuration.
+
+\paragraph{Star-heated regions.} All boxes with stars are in the training set; the validation and test maps contain
+only externally heated gas, so the performance near embedded sources is not measured.
+
+\paragraph{Calibration.} All models are overconfident as sampled, and the final model needs a widening factor of
+1.21 (density) and 1.47 (temperature). The factor fitted on validation maps transfers to the test maps, but a model
+that is calibrated without it would be preferable. The widening is applied per cell and must not be used for
+integrated quantities: widening each cell around its mean destroys the consistency of a draw's totals (for model~I
+the column error rose from 0.012 to 0.096\,dex).
+
+\paragraph{Totals vs accuracy.} Model~I still reproduces the line-of-sight totals better. The residual model learns
+the totals only through the explicit totals term, and its improvement was still continuing at the end of training,
+so more fine-tuning would probably reduce the gap further, at the price of slightly noisier single draws.
+
+\paragraph{Test set.} All 52 test families have now been used once for the final model (and families 1--24 also
+earlier). Any further development must be judged on validation maps only, and the numbers of
+Table~\ref{tab:model:test} remain the final test result.
+
+% -----------------------------------------------------------------------------------------------------
+\subsection{Reproducibility}
+\label{sec:model:repro}
+
+The code is in \texttt{STARFORGE/Diffusion\_3D\_new} (commits \texttt{4d4bda2}: pipeline, \texttt{44fbb70}:
+stage-4 continuations, \texttt{d280c63}: test evaluation, \texttt{a14fd61}: test plots). Table~\ref{tab:model:files}
+lists the entry points; all settings are in \texttt{configs/}, where \texttt{base.py} holds the shared settings
+and each stage configuration only adds its own. The outputs (checkpoints, logs, evaluations) are in
+\texttt{Diffusion\_3D\_new/output/}; the baseline~I is read from the development repository
+(\nolinkurl{Diffusion_3D/output/spatial_allbands/I_F_energy_score}). The result figures of this section are
+produced by \texttt{docs/thesis/make\_figures.py} from these outputs.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Entry points of the code.}
+  \label{tab:model:files}
+  \small
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}>{\raggedright\arraybackslash}p{0.53\textwidth}@{}}
+    \toprule
+    Command & Purpose \\
+    \midrule
+    \texttt{run\_pipeline.sh}                                   & stages 1--4a, evaluation and comparison on val16 \\
+    \texttt{stage1\_slos.py -c configs/slos.py}                 & stage 1 \\
+    \texttt{stage2\_regression.py -c configs/regression.py}     & stage 2 \\
+    \texttt{stage3\_residual.py -c configs/residual.py}         & stage 3 \\
+    \texttt{stage3\_residual.py -c configs/finetune.py}         & stage 4a (\texttt{finetune\_long.py}: 4b,
+                                                                  \texttt{finetune\_fastema.py}: 4c) \\
+    \texttt{evaluate.py RUN [--selection NPZ]}                  & 128 whole-map draws on val16 or a test selection \\
+    \texttt{compare\_val16.py}, \texttt{test\_eval.py}          & comparison metrics (validation; test with $s$ from val16) \\
+    \texttt{physics\_diagnostic.py}                             & emission consistency and shielding \\
+    \texttt{tools/emulator.py}, \texttt{tools/tta\_mu.py}       & learned forward model and information-limit test; rotation averaging of $\vmu$ \\
+    \texttt{run\_test\_eval.sh}                                 & the complete test evaluation (test16, test28) \\
+    \bottomrule
+  \end{tabular}
+\end{table}

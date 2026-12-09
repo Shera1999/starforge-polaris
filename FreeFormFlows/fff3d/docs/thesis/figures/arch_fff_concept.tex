@@ -1,0 +1,48 @@
+% How a (residual) free-form flow represents the posterior of one observed map. TikZ, \input from fff.tex.
+\begin{tikzpicture}[font=\footnotesize,
+  data/.style={draw, fill=gray!8, align=center, inner sep=3pt, rounded corners=1pt, font=\scriptsize},
+  arr/.style={-{Latex[length=2.2mm]}, very thick},
+  cond/.style={-{Latex[length=2mm]}, thick, blue!60!black, dashed},
+  lbl/.style={font=\scriptsize, align=center, text=black!75}]
+
+  % ---- latent space: standard Gaussian ----
+  \fill[blue!6] (0,0) circle (13mm);
+  \foreach \r/\o in {13/15, 9/35, 5/60} \draw[blue!40, thin] (0,0) circle (\r mm);
+  \foreach \p in {(-4mm,3mm),(5mm,-2mm),(1mm,6mm),(-6mm,-5mm),(7mm,5mm),(-1mm,-8mm),(3mm,1mm),(-9mm,1mm)}
+    \fill[blue!60!black] \p circle (0.6mm);
+  \node[lbl, text width=40mm] at (0,-24mm) {\textbf{latent space}\\ $\mathbf{z}\sim\mathcal{N}(0,\mathbf{I})$: plain noise,\\
+        one number per cell and quantity\\ (same size as $\mathbf{r}$, no bottleneck)};
+
+  % ---- residual space: the posterior of this map ----
+  \fill[green!8, draw=green!45!black, thin] plot[smooth cycle, tension=0.8]
+    coordinates {(48mm,2mm) (54mm,11mm) (64mm,9mm) (73mm,12mm) (78mm,3mm) (72mm,-7mm) (62mm,-5mm) (53mm,-11mm)};
+  \foreach \p in {(52mm,0mm),(57mm,7mm),(63mm,4mm),(70mm,8mm),(74mm,1mm),(66mm,-3mm),(56mm,-6mm),(60mm,1mm)}
+    \fill[green!35!black] \p circle (0.6mm);
+  \node[lbl, text width=46mm] at (63mm,-24mm) {\textbf{residual space}\\ $p(\mathbf{r}\mid\tilde{\mathbf{y}},\boldsymbol{\mu})$: all residual
+        cubes\\ consistent with this observed map\\ (complicated, correlated, non-Gaussian)};
+
+  % ---- the two maps ----
+  \draw[arr, black!55] (46mm,5mm) to[bend right=22]
+      node[above, lbl, text=black] (enc) {\textbf{encoder} $f_\theta(\mathbf{r};\mathbf{c})$\\ real residual $\to$ noise (training only)} (15mm,5mm);
+  \draw[arr, green!45!black] (15mm,-5mm) to[bend right=22]
+      node[below, lbl, text=black] {\textbf{decoder} $g_\phi(\mathbf{z};\mathbf{c})$\\ noise $\to$ new residual (sampling)} (46mm,-5mm);
+
+  % ---- condition ----
+  \node[data, fill=orange!8, text width=74mm] (c) at (31mm,30mm) {\textbf{condition} $\mathbf{c}=[\tilde{\mathbf{y}},\boldsymbol{\mu}]$, per sightline:
+        observed 38-band map $\tilde{\mathbf{y}}$ and stage-2 mean cube $\boldsymbol{\mu}(\tilde{\mathbf{y}})$};
+  \draw[cond] (c.south) -- node[right, lbl, text width=40mm] {selects the posterior: a different map gives a different shape on the right} (enc.north);
+
+  % ---- back to cubes ----
+  \node[data, fill=yellow!8, text width=34mm] (x) at (108mm,0) {\textbf{posterior draws}\\ of the cube\\[1pt]
+        $\mathbf{x}=\text{unscale}(\boldsymbol{\mu}+\mathbf{r}_\mathrm{std}\odot\mathbf{r})$\\[1pt] one decoder call each};
+  \draw[arr, black!55] (79mm,0) -- node[above, lbl] {add $\boldsymbol{\mu}$} (x.west);
+
+  % ---- what training does ----
+  \node[data, fill=white, text width=150mm, align=left] at (52mm,-46mm) {%
+    \textbf{Training} (true residual $\mathbf{r}$ of a training patch): (1) encode, $\mathbf{z}=f_\theta(\mathbf{r};\mathbf{c})$, and make $\mathbf{z}$ look like
+    $\mathcal{N}(0,\mathbf{I})$ (likelihood, including the volume change $\log|\det J_f|$, estimated with the decoder's Jacobian);
+    (2) require $g_\phi(f_\theta(\mathbf{r}))=\mathbf{r}$ (reconstruction), so $g_\phi$ is the inverse of $f_\theta$;
+    (3) from F4 on, also score fresh decoder samples against the truth (energy scores).\\[2pt]
+    \textbf{Sampling}: new noise $\mathbf{z}$ $\to$ decoder $\to$ a new residual from the right-hand distribution; different
+    $\mathbf{z}$ give different, equally consistent cubes.};
+\end{tikzpicture}

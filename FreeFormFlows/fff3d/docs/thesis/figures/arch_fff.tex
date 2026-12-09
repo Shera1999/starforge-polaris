@@ -1,0 +1,44 @@
+% Residual free-form flow: training (top) and sampling (bottom). TikZ, \input from fff.tex.
+\begin{tikzpicture}[font=\footnotesize,
+  net/.style={draw, rounded corners=2pt, fill=#1, align=center, minimum height=13mm, text width=34mm, inner sep=2pt, font=\scriptsize},
+  net/.default=blue!6,
+  data/.style={draw, fill=gray!8, align=center, inner sep=3pt, rounded corners=1pt, font=\scriptsize},
+  loss/.style={draw, fill=red!7, align=center, inner sep=3pt, rounded corners=1pt, font=\scriptsize},
+  arr/.style={-{Latex[length=2mm]}, thick, black!60},
+  cond/.style={-{Latex[length=2mm]}, thick, blue!60!black, dashed},
+  lbl/.style={font=\scriptsize, align=center, text=black!70}]
+
+  % ---- training ----
+  \node[data] (x) at (0,0) {truth $\tilde{\mathbf{x}}$\\ (whole patch)};
+  \node[data] (r) at (27mm,0) {residual\\ $\mathbf{r}=(\tilde{\mathbf{x}}-\boldsymbol{\mu})/\mathbf{r}_\mathrm{std}$};
+  \node[net] (f) at (63mm,0) {\textbf{encoder} $f_\theta(\mathbf{r};\mathbf{c})$\\ $\mathbf{r}+F_\theta(\mathbf{r};\mathbf{c})$\\ (stage-2 architecture)};
+  \node[data] (z) at (95mm,0) {latent $\mathbf{z}$\\ $\to\mathcal{N}(0,\mathbf{I})$};
+  \node[net=green!8] (g) at (127mm,0) {\textbf{decoder} $g_\phi(\mathbf{z};\mathbf{c})$\\ $\mathbf{z}+G_\phi(\mathbf{z};\mathbf{c})$\\ (+ optional 3D block)};
+  \node[data] (rh) at (127mm,-19mm) {reconstruction $\hat{\mathbf{r}}$};
+  \draw[arr] (x) -- (r);
+  \draw[arr] (r) -- (f);
+  \draw[arr] (f) -- (z);
+  \draw[arr] (z) -- (g);
+  \draw[arr] (g) -- (rh);
+
+  \node[data, fill=orange!8] (mu) at (27mm,20mm) {stage-2 mean $\boldsymbol{\mu}(\tilde{\mathbf{y}})$ (frozen)};
+  \node[data] (y) at (-2mm,20mm) {observed $\tilde{\mathbf{y}}$};
+  \node[data, fill=blue!4] (c) at (95mm,20mm) {condition $\mathbf{c}=[\tilde{\mathbf{y}},\boldsymbol{\mu}]$};
+  \draw[arr] (y) -- (mu);
+  \draw[arr] (mu) -- (c);
+  \draw[arr] (mu) -- (r);
+  \draw[cond] (c) -| (f);
+  \draw[cond] (c) -| (g);
+
+  \node[loss, text width=88mm, align=left] (L) at (50mm,-20mm) {$\mathcal{L}=\underbrace{\tfrac{1}{D}\bigl[\tfrac12\Vert\mathbf{z}\Vert^2
+      -\mathbf{v}^\top J_f\,\mathrm{sg}(J_g\mathbf{v})\bigr]}_{\text{NLL surrogate}}
+      +\beta\,\overline{(\mathbf{r}-\hat{\mathbf{r}})^2}
+      \;\bigl[+\lambda_\mathrm{ES}\,\mathrm{ES}+\lambda_\mathrm{tot}\,\mathrm{ES}_\mathrm{tot}\bigr]$};
+  \draw[arr, red!50!black] (rh) -- (L);
+
+  % ---- sampling ----
+  \node[data, fill=yellow!8, text width=150mm, align=left] (smp) at (60mm, -38mm) {\textbf{Posterior sampling} for an observed map:
+    $\boldsymbol{\mu}=\boldsymbol{\mu}(\tilde{\mathbf{y}})$ once per map; for every draw $\mathbf{z}\sim\mathcal{N}(0,T^2\mathbf{I})$ over the whole
+    $64\times64$ map, $\mathbf{x}=\text{unscale}\bigl(\boldsymbol{\mu}+\mathbf{r}_\mathrm{std}\odot g_\phi(\mathbf{z};[\tilde{\mathbf{y}},\boldsymbol{\mu}])\bigr)$:
+    \textbf{one decoder call per draw} (the residual diffusion model needs 63 network calls). The encoder is used only in training.};
+\end{tikzpicture}

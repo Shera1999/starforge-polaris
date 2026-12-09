@@ -1,0 +1,37 @@
+% Stand-alone build of the training chapter. In the thesis, \input{training} and add training.bib.
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=25mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs,array}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds}
+\usepackage[round,authoryear]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\title{Reconstructing three-dimensional dust cubes from multi-band maps\\ with a staged diffusion model}
+\author{}
+\date{\today}
+
+\emergencystretch=2em
+% let large figures sit near their text
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.6}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.75}
+\setcounter{topnumber}{3}
+\setcounter{totalnumber}{5}
+\begin{document}
+\maketitle
+\tableofcontents
+\clearpage
+
+\input{training}
+
+\clearpage
+
+\bibliographystyle{plainnat}
+\bibliography{training}
+\end{document}

@@ -1,0 +1,59 @@
+% One map of the flow (encoder f or decoder g; same layers), with the parts present in each stage. TikZ, \input from fff.tex.
+\begin{tikzpicture}[font=\footnotesize,
+  blk/.style={draw, rounded corners=1.5pt, fill=#1, align=center, minimum width=14mm, minimum height=9mm, inner sep=1pt, font=\scriptsize},
+  blk/.default=blue!8,
+  new/.style={dashed, thick},
+  data/.style={draw, fill=gray!8, align=center, inner sep=2pt, rounded corners=1pt, font=\scriptsize},
+  arr/.style={-{Latex[length=1.6mm]}, thick, black!55},
+  film/.style={-{Latex[length=1.4mm]}, blue!55!black},
+  lbl/.style={font=\scriptsize, align=center, text=black!70}]
+
+  % ---- row A (left to right); blocks numbered from 0 as in the code and the diffusion chapter ----
+  \node[data, minimum height=9mm] (v) at (0,0) {$\mathbf{v}$ in\\ 128 / 256};
+  \node[blk] (inp) at (17mm,0) {in-proj\\ $\to$1024};
+  \node[blk] (b0) at (34mm,0) {B0};
+  \node[blk] (b1) at (51mm,0) {B1};
+  \node[blk] (b2) at (68mm,0) {B2};
+  \node[blk=orange!15, new] (s1) at (85mm,0) {2D conv\\ $d{=}1$};
+  \node[blk] (b3) at (102mm,0) {B3};
+  \node[blk] (b4) at (119mm,0) {B4};
+  % ---- row B (right to left) ----
+  \node[blk=orange!15, new] (s2) at (119mm,-26mm) {2D conv\\ $d{=}2$};
+  \node[blk] (b5) at (102mm,-26mm) {B5};
+  \node[blk] (b6) at (85mm,-26mm) {B6};
+  \node[blk=orange!15, new] (s3) at (68mm,-26mm) {2D conv\\ $d{=}4$};
+  \node[blk=orange!15, new] (ctx) at (51mm,-26mm) {whole-map\\ context};
+  \node[blk] (b7) at (34mm,-26mm) {B7};
+  \node[blk] (out) at (17mm,-26mm) {LN +\\ out-proj\\ (zero)};
+  \node[circle, draw, thick, inner sep=0.5pt, font=\small] (plus) at (0,-26mm) {$+$};
+  \node[blk=violet!15, new] (r3d) at (-17mm,-26mm) {3D depth\\ block};
+  \node[data, minimum height=9mm] (o) at (-35mm,-26mm) {out\\ 128 / 256};
+
+  \foreach \a/\b in {v/inp, inp/b0, b0/b1, b1/b2, b2/s1, s1/b3, b3/b4, s2/b5, b5/b6, b6/s3, s3/ctx, ctx/b7, b7/out, out/plus, plus/r3d, r3d/o}
+    \draw[arr] (\a) -- (\b);
+  \draw[arr] (b4) -- (s2);
+  \draw[arr] (v) -- node[left, lbl] {skip:\\ identity} (plus);
+
+  % ---- condition ----
+  \node[data] (y) at (5mm,32mm) {$\tilde{\mathbf{y}}$: 38 bands\\ (114 for $\mathbf{B}$)};
+  \node[data, fill=green!12, new] (mu) at (5mm,20mm) {$\boldsymbol{\mu}$: 128 / 256\\ (residual stages)};
+  \node[data, fill=blue!5, text width=56mm] (c) at (68mm,26mm) {condition embedding (MLP $\to$ 256) of $\tilde{\mathbf{y}}$ [and $\boldsymbol{\mu}$]\\
+        $+$ embedding of a constant noise level $\tfrac14\ln\sigma_r$\\ $\Rightarrow$ FiLM scale and shift in every block B0--B7};
+  \draw[arr] (y.east) -- (c.west |- y.east);
+  \draw[arr] (mu.east) -- (c.west |- mu.east);
+  \draw[blue!55!black] (c.south) -- (68mm,12mm);
+  \draw[blue!55!black] (34mm,12mm) -- (136mm,12mm) -- (136mm,-40mm) -- (34mm,-40mm);
+  \foreach \b in {b0, b1, b2, b3, b4} \draw[film] (\b.north |- 0,12mm) -- (\b.north);
+  \foreach \b in {b5, b6, b7} \draw[film] (\b.south |- 0,-40mm) -- (\b.south);
+
+  % ---- legend ----
+  \node[data, fill=white, text width=168mm, align=left] at (50mm,-60mm) {%
+    \tikz\draw[fill=blue!8] (0,0) rectangle (3mm,2mm); per-sightline residual MLP (width 1024, 8 FiLM blocks): \textbf{all stages}\quad
+    \tikz\draw[fill=orange!15, dashed] (0,0) rectangle (3mm,2mm); 2D spatial layers and whole-map context: \textbf{F2, F3, F4}\\
+    \tikz\draw[fill=green!12, dashed] (0,0) rectangle (3mm,2mm); $\boldsymbol{\mu}$ inputs of the condition MLP (zero-initialised): \textbf{F3, F4} (residual)\quad
+    \tikz\draw[fill=violet!15, dashed] (0,0) rectangle (3mm,2mm); 3D depth block (32 ch., dilations 1--8): \textbf{decoder of F4 + 3D decoder only}\\[1pt]
+    Dashed border: zero-initialised when first added, so the network output is unchanged at that moment. Encoder and decoder are two
+    separate copies of this network ($2\times25.6$\,M parameters for dust); the encoder maps $\mathbf{r}\to\mathbf{z}$, the decoder
+    $\mathbf{z}\to\mathbf{r}$ (or $\tilde{\mathbf{x}}\leftrightarrow\mathbf{z}$ in F1/F2). In F3--F4 all blue and orange weights start
+    from the stage-2 regression network; in F2 the orange layers start at zero on top of F1.};
+\end{tikzpicture}

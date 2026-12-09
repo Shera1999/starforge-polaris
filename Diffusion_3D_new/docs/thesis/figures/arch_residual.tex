@@ -1,0 +1,26 @@
+% Stage-3/4 network (residual diffusion denoiser) and the stage-3/4 training losses (TikZ).
+\begin{tikzpicture}[font=\footnotesize,
+  op/.style={draw, rounded corners=1.5pt, fill=blue!8, align=center, inner sep=3pt},
+  nw/.style={draw, rounded corners=1.5pt, fill=green!15, align=center, inner sep=3pt},
+  ls/.style={draw, rounded corners=1.5pt, fill=red!7, align=left, inner sep=4pt},
+  io/.style={align=center, inner sep=1pt},
+  ar/.style={-{Latex[length=1.6mm]}, semithick}]
+
+  \node[op, minimum height=30mm, text width=52mm] (net) at (0,0) {\textbf{2D network}\\[2pt] stage-2 architecture and weights\\ (condition MLP widened by 128\\ zero-initialised $\boldsymbol\mu$ inputs)\\[3pt] EDM preconditioning\\ $c_\mathrm{skip}, c_\mathrm{out}, c_\mathrm{in}, c_\mathrm{noise}$};
+  \node[io, anchor=east] (rn) at (-3.4, 0.85) {$\mathbf{r}+\sigma\boldsymbol\epsilon$ {\scriptsize ($64^2\times128$)}};
+  \node[io, anchor=east] (sg) at (-3.4, 0) {$\sigma$ {\scriptsize (one per map or patch)}};
+  \node[io, anchor=east] (yc) at (-3.4, -0.85) {$[\tilde{\mathbf{y}},\boldsymbol\mu]$ {\scriptsize ($64^2\times(38+128)$)}};
+  \foreach \n in {rn, sg, yc} \draw[ar] (\n.east) -- (\n.east -| net.west);
+
+  \node[nw, minimum height=30mm, text width=66mm] (r3) at (7.6, 0) {\textbf{noise-aware 3D depth block}\\[2pt]
+     per-voxel inputs: denoised cube (2), $c_\mathrm{in}\cdot$noisy cube (2),\\ $\boldsymbol\mu$ cube (2), observation embedding (16), depth code (9)\\[2pt]
+     4 residual 3D blocks ($d=1,2,4,8$),\\ noise level by FiLM in every block\\[2pt] output convolution zero-initialised};
+  \draw[ar] (net) -- node[above, font=\scriptsize] {$D_\mathrm{2D}$} (r3);
+  \node[io, anchor=west] (D) at (11.6, 0) {$D_\theta(\mathbf{r}+\sigma\boldsymbol\epsilon;$\\$\sigma,[\tilde{\mathbf{y}},\boldsymbol\mu])$};
+  \draw[ar] (r3) -- (D);
+
+  \node[ls, text width=150mm, anchor=north] (l3) at (4.0, -2.2) {\textbf{Stage 3}: \ $\mathcal{L}_\mathrm{EDM}=\mathbb{E}_{\sigma,\boldsymbol\epsilon}\,\lambda(\sigma)\,\bigl\Vert D_\theta(\mathbf{r}+\sigma\boldsymbol\epsilon;\sigma,[\tilde{\mathbf y},\boldsymbol\mu])-\mathbf{r}\bigr\Vert^2$ \ on random $32^2$, $48^2$ and $64^2$ patches, one $\sigma$ per patch.};
+  \node[ls, text width=150mm, anchor=north] (l4) at (4.0, -3.25) {\textbf{Stage 4}: draw $m=4$ samples $\mathbf{r}^{(1)},\dots,\mathbf{r}^{(4)}$ of whole patches with a 10-step Heun sampler, keeping the gradients of every step (gradient checkpointing; at most 4096 sightlines per step); $\mathbf{x}^{(k)}=\boldsymbol\mu+\mathbf{r}_\mathrm{std}\odot\mathbf{r}^{(k)}$,\\[3pt]
+     \hspace*{10mm}$\mathcal{L}=\mathcal{L}_\mathrm{EDM}+w_\mathrm{ES}\,\mathrm{ES}\bigl(\{\mathbf{x}^{(k)}_{ij}\}_k,\,\mathbf{x}_{ij}\bigr)+w_\mathrm{tot}\,\mathrm{ES}\bigl(\{\mathbf{t}(\mathbf{x}^{(k)}_{ij})\}_k,\,\mathbf{t}(\mathbf{x}_{ij})\bigr)$,\\[3pt]
+     with $\mathbf{t}$ = (log$_{10}$ column, mass-weighted $T$) in units of $(0.03\,\mathrm{dex}, 0.03\,\mathrm{K})$, $w_\mathrm{ES}=1$, $w_\mathrm{tot}=0.2$.};
+\end{tikzpicture}

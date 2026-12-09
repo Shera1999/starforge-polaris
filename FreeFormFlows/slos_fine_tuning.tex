@@ -1,0 +1,260 @@
+\documentclass[11pt]{report}
+\usepackage[T1]{fontenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,graphicx,url}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{output/fff_polaris_whole_picture/three_stages/}}
+\newcommand{\E}{\mathbb E}
+\begin{document}
+\chapter{Inferring dust structure in depth from continuum maps}
+A continuum map records intensity at a position on the sky. The physical quantities we seek, dust mass density and dust temperature, vary along a third coordinate that the image does not resolve. A bright pixel can contain a large amount of relatively cool material or a smaller amount of warmer material. Observations at several wavelengths constrain this ambiguity through the shape of the spectrum. Even with a well-sampled spectrum, assigning material to a particular depth remains an inverse problem.
+
+This chapter asks how much the sky surrounding a sightline contributes to that assignment. We begin with the spectrum of a single line of sight (SLOS). We then allow the inference model to use spectra from a local patch, and finally supply a coarse view of the entire map. At each stage the target remains the same ordered pair of density and temperature profiles. This permits a comparison at three levels: the accuracy of a central estimate, the dispersion of possible profiles, and the spatial structure recovered when those estimates are assembled into a cube.
+
+\section{The single-sightline experiment}
+\subsection{Information available along a ray}
+The synthetic observations are multi-band Stokes~$I$ maps from POLARIS, a Monte Carlo radiative-transfer code \cite{polaris}. A useful limiting case for understanding the inverse problem is optically thin thermal emission with negligible scattering. In that limit the specific intensity along sky direction $u$ takes the schematic form
+\begin{equation}
+ I_\nu(u)\simeq \int \kappa_\nu\,\rho_{\rm d}(u,s)\,
+ B_\nu[T_{\rm d}(u,s)]\,{\rm d}s ,
+ \label{eq:thin}
+\end{equation}
+where $s$ measures distance along the ray, $\kappa_\nu$ is the mass absorption coefficient and $B_\nu$ is the Planck function. Exchanging two parcels along the ray leaves this integral unchanged if each parcel retains its temperature, density, opacity and path length. The full transport problem can have additional sensitivity to ordering through attenuation and illumination. Equation~\eqref{eq:thin} illustrates a source of degeneracy; the actual intensities used for training come from the simulation.
+
+Throughout this chapter, a posterior denotes the conditional distribution learned from paired simulated observations and profiles. The simulation ensemble determines which density and temperature configurations occur together. A depth constraint learned from the ensemble can therefore reflect both spectral information and regularities of simulated clouds. Its transfer to a different population of clouds is a separate empirical question.
+
+\subsection{Construction of one training example}
+At each position of a $64\times64$ map we take the 38 logged intensities in wavelength order. The bands extend from 3.4 to 1380 micrometres, with intensity measured in $\mathrm{MJy\,sr^{-1}}$ before taking logarithms. Each target is an ordered vector of dimension $D=128$,
+\begin{equation}
+ x^{\rm phys}=(\ell_0,\ldots,\ell_{63},T_0,\ldots,T_{63}),\qquad
+ \ell_k=\log_{10}\!\left[\rho_{{\rm d},k}/(1\,{\rm g\,cm^{-3}})\right].
+ \label{eq:target}
+\end{equation}
+$T_k$ is the dust temperature in kelvin, and layer zero is nearest the observer. Reversing the layer order would preserve the distribution of values within a profile while changing its physical interpretation. We retain the same ordering during training, inference, and assembly of the cube.
+
+We centre and scale each intensity band and each target coordinate separately with the stored training statistics. We denote the standardized target by $x$. This transformation gives a unit of loss a comparable meaning for coordinates with very different physical scales. Before computing errors we undo target standardization, retaining logarithmic density. A density error in dex thus describes a multiplicative discrepancy in physical density; a temperature error in kelvin is additive. Training, validation, and testing use separate simulation families. A large number of pixels from one cloud gives dense spatial sampling, but those pixels share structure. The family grouping becomes important when we assess evidence for small differences between models.
+
+\section{A distribution over complete depth profiles}
+\subsection{Conditional encoder and decoder}
+Let $c$ denote the information available for the central pixel. The model learns an encoder $f(x,c)$ mapping a known profile to a latent vector $z\in\mathbb R^{128}$ and a decoder $g(z,c)$ in the reverse direction. At inference we sample $z\sim\mathcal N(0,I_{128})$ and pass it through the decoder. One draw specifies both quantities at every depth. A high density at one layer and a low temperature at another can therefore occur together in a realization. Independently resampling the marginal distribution at each coordinate would discard this dependence.
+
+An observation-dependent affine transformation gives the model explicit control of the location and scale of each target coordinate. With elementwise multiplication $\odot$ and division $\oslash$, the maps take the form
+\begin{align}
+ f(x,c)&=F_\theta\big((x-\mu(c))\oslash s(c),c\big),\\
+ g(z,c)&=\mu(c)+s(c)\odot G_\phi(z,c),\qquad
+ s(c)=\exp\!\left[3\tanh\!\big(a(c)/3\big)\right].
+\end{align}
+The two directions share the head that predicts $\mu$ and $a$. Bounding the log scale keeps the division in the encoder finite and positive. The remaining transformations can mix all 128 coordinates. Consequently the affine head can rescale each layer individually while the generated profiles retain dependencies across layers.
+
+Both transformations use residual multilayer perceptrons with hidden width 192 and two residual blocks. A condition network of width 192 supplies feature-dependent scales and shifts inside the blocks. The spectrum can therefore influence a prediction through two routes. It can shift or rescale the output through the affine head, and it can change the nonlinear transformation of a particular latent draw inside the residual blocks. Two spectra with similar central profiles can in principle support different combinations of departures from those profiles.
+
+\subsection{Learning an approximate inverse}
+For a fixed condition and an exactly invertible differentiable encoder, the change-of-variables formula gives the negative log density, up to an additive constant, as
+\begin{equation}
+ \tfrac12\|f(x,c)\|_2^2-\log|\det J_x f(x,c)|.
+ \label{eq:volume}
+\end{equation}
+The first term favours encoded profiles typical of the Gaussian base distribution. The determinant accounts for compression or expansion of profile space. A dense Jacobian has 128 rows per example. Free-form-flow training uses a gradient estimator for the volume contribution and learns an approximate inverse through reconstruction \cite{fff}.
+
+The implementation draws a random direction $v$ with $\E[vv^\top]=I$. At $z=f(x,c)$ the encoder supplies $J_x f^\top v$ and the decoder supplies $J_z g\,v$. Their inner product enters the surrogate with a negative sign; the decoder product is detached for differentiation of this term. One probe is used per training example in the spatial runs. Reconstruction penalizes $\|x-g(f(x,c),c)\|_2^2$, encouraging the decoder used for sampling to invert the encoder on training profiles. The scalar surrogate recorded during optimization should consequently be read as a training diagnostic. Evaluating the physical credibility of the generated profiles requires separate held-out measurements.
+
+We also compare independent conditional draws $A$ and $B$ with the observed target. The two-draw energy score used here is
+\begin{equation}
+ \mathcal E=\E\left[
+ \frac{\|A-x\|_2+\|B-x\|_2-\|A-B\|_2}{2\sqrt D}\right].
+ \label{eq:energy}
+\end{equation}
+The first two distances reward proximity to the measured profile. The third accounts for dispersion between draws. Without this correction, minimizing distance to a single truth could reward a model for concentrating too much mass near a central estimate. The energy score evaluates predictive distributions through distances between multivariate realizations \cite{energy}. Standardization and the factor $\sqrt D$ specify the geometry and normalization used in this experiment.
+
+With supervision of the zero-latent prediction active, both spatial fine-tuning rounds minimize
+\begin{equation}
+ \mathcal L=\mathcal L_{\rm FFF}
+ +100\,\E\|x-g(f(x,c),c)\|_2^2
+ +512\,\mathcal E
+ +128\,\E\!\left[D^{-1}\|x-g(0,c)\|_2^2\right].
+ \label{eq:objective}
+\end{equation}
+Here $\mathcal L_{\rm FFF}$ includes the Gaussian latent cost and the volume-gradient surrogate. The reconstruction term sums squared errors over coordinates; the final term averages them. This convention matters when interpreting the numerical coefficients. The last term encourages the condition alone to predict a central profile. For a nonlinear decoder the image of the latent origin need not coincide with a coordinate-wise posterior median. We therefore compute the reported median from samples.
+
+\subsection{Establishing the SLOS baseline}
+The initial full-data spectral run made 12 shuffled passes over 18,898,944 training sightlines. Its checkpoint criterion was energy score on 32,768 validation sightlines. Two further full passes at learning rate $2\times10^{-5}$ produced the epoch-14 starting point for spectral refinement. The SLOS checkpoint in the figures is the refined model downstream of these steps.
+
+Spectral refinement retains the 38 intensities and adds 37 adjacent-band differences. If $L_b$ denotes logged intensity in band $b$, a centred difference is proportional to
+\[
+ (L_{b+1}-L_b)-\E_{\rm train}(L_{b+1}-L_b).
+\]
+Each difference is divided by its training scale. Before centring, a difference represents a log intensity ratio. These features make spectral shape directly accessible to the network while the original channels preserve absolute brightness. They introduce no additional observations. The resulting 75 features per pixel and the supervision of $g(0,c)$ establish the single-spectrum reference for the spatial experiments.
+
+\section{First fine-tuning round: local sky structure}
+\subsection{Representing the neighbourhood}
+Two positions with the same central spectrum can occupy different environments. One may be a local brightness peak while the other lies in a nearly uniform extended region. The SLOS model receives identical inputs in these cases. Local fine-tuning supplies a measure of the environmental difference while keeping the target anchored to the central sightline.
+
+Let $p_u\in\mathbb R^{75}$ be the spectral features at offset $u$ from the target. An initial adaptation used a $3\times3$ patch. The expanded local model uses three square rings defined by the maximum coordinate distance $\|u\|_\infty$: distance 1, distance 2, and distances 3 through 4. They contain 8, 16 and 56 offsets, respectively. For each ring $R$ we compute
+\begin{equation}
+ m_R=|R|^{-1}\sum_{u\in R}(p_u-p_0),\qquad
+ d_R=|R|^{-1}\sum_{u\in R}|p_u-p_0|.
+ \label{eq:rings}
+\end{equation}
+The absolute value acts componentwise. A small signed contrast can indicate either a uniform ring or cancellation between bright and faint neighbours. The absolute contrast distinguishes those cases. Averaging loses orientation: rotating a structure around the target can leave the two summaries unchanged.
+
+The central vector, six contrast vectors and three ring-availability flags give $75(1+6)+3=528$ conditioning inputs. Reducing the aperture zeros the excluded rings and their flags. Thus a measured uniform ring and an unavailable ring have different representations. At the edge of a map an off-map offset contributes zero contrast and retains its place in the denominator of Eq.~\eqref{eq:rings}. Edge contrast can consequently be attenuated even when the aperture flag is active.
+
+\subsection{Full-pass continuation and checkpoint selection}
+The local flow descends from the variable-aperture model trained with seed 948. The first round of full-pass fine-tuning updates all model parameters. An epoch shuffles 4,614 maps, packs eight at a time, and processes all 4,096 central sightlines per map in batches of 1,024. Each training sightline receives an aperture of side 3, 5 or 9 with equal probability. The common weights must serve three extents of available sky. Validation and the comparisons below use the full aperture.
+
+AdamW starts at $2\times10^{-5}$ with weight decay $10^{-6}$ and gradient norm clipping at 1. For validation we draw 32 profiles per sightline. If $e_{\rho,k}$ and $e_{T,k}$ denote the physical-unit median RMSEs at epoch $k$, the selection score is
+\[
+ S_k=\tfrac12(e_{\rho,k}/e_{\rho,0}+e_{T,k}/e_{T,0}).
+\]
+Each denominator comes from the immediate spatial parent. This prevents the arbitrary choice of kelvin and dex from setting the relative importance of the targets. A checkpoint must improve the score by more than $10^{-4}$ to reset patience. Three and six consecutive missed improvements halve the learning rate; eight end training. Epoch 25 gave the lowest score, 0.93830, with validation errors of 0.32123 dex and 0.22910 K. Training ended after epoch 33. Comparing this checkpoint with SLOS measures the cumulative effect of spatial adaptation and continued optimization. The comparison alone cannot isolate the contribution of any individual ring.
+
+\section{Second fine-tuning round: conditioning on the whole map}
+\subsection{A residual correction with a coarse field of view}
+The next question is whether a wider environment carries information beyond the local patch. This time the encoder, decoder and affine head from epoch 25 are frozen. Only a new network that corrects the existing condition is trained. Write the input map as $Y\in\mathbb R^{64\times64\times38}$ and the local condition at $u$ as $c_u$. The whole-map branch implements
+\begin{align}
+ H &= {\rm Conv}_{4\times4}\!\left({\rm Pad}_{\rm circ}
+                ({\rm AvgPool}_{16\times16}(Y))\right),\\
+ c'_u &=c_u+\big[W\,{\rm SiLU}({\rm Interp}(H)_u)+b,\;0,\;0,\;0\big].
+ \label{eq:adapter}
+\end{align}
+Pooling reduces the image to $4\times4$ coarse cells. A convolution with 48 output channels spans all 16 cells. Circular padding allows their relative arrangement to vary with output position. Bilinear interpolation returns the resulting feature field to the original grid. The linear projection supplies 525 corrections at each selected pixel. The trailing three zeros preserve the aperture flags.
+
+Distant regions influence the prediction through their coarse mean spectra. Fine structure inside a $16\times16$ cell can disappear during pooling, while nearby contrasts continue to reach the flow through its existing local features. Circular padding imposes a specific boundary convention on the coarse branch. Zero initialization of the final projection yields exactly zero correction at initialization. Any change during fine-tuning therefore starts from the previously selected flow.
+
+\subsection{A matched control and the meaning of an epoch}
+A separate local adapter tests whether an equally sized correction with local spatial support can account for an apparent benefit. This branch averages over $3\times3$ pixels and applies a dilated convolution with replicated edge padding. It uses the same channel count, projection, training seeds and selection protocol. The local and whole-map adapters are sibling experiments initialized from the same epoch-25 flow. The third column of the figures denotes the whole-map sibling.
+
+For either sibling the number of trainable parameters is
+\[
+ (38\cdot48\cdot4^2+48)+(48\cdot525+525)=54{,}957.
+\]
+Gradients of Eq.~\eqref{eq:objective} still pass through the frozen flow to reach the input correction, but only the adapter weights receive optimizer updates. Each epoch samples 256 maps without replacement and 512 distinct target pixels per selected map. One optimizer step is taken per map, using AdamW at $10^{-4}$ and adapter gradient norm clipping at 1. Each sibling runs for 32 epochs and retains the smallest mean relative validation RMSE. Epoch 27 supplied the whole-map checkpoint ($S=0.98510$ relative to initialization).
+
+The sampling scheme explains the short training time. One adapter epoch evaluates $256\cdot512=131{,}072$ target profiles. A first-round epoch covers $4{,}614\cdot4{,}096=18{,}898{,}944$, about 144 times as many. Even over 32 epochs one adapter processes 4,194,304 target presentations, fewer than one quarter of a first-round pass. The full image is available for context on each selected map, while the loss and its derivatives are evaluated at the sampled targets. Epoch counts alone would conceal most of the difference in workload.
+
+\section{Design of the held-out comparison}
+The test panel contains one map from each of 16 held-out simulation families and 128 pixels per map. All three checkpoints see the same 2,048 sightlines in the same order. The original checkpoint-selection and interval-calibration panels use separate validation families. Testing uses 256 draws per sightline, with the random generator reset to seed 18493 for each model. We use the same standardization statistics and transform samples back to the units of Eq.~\eqref{eq:target}. Pairing removes differences in target difficulty that could arise from independently sampling a test panel for each model. Common latent draws also control one source of Monte Carlo variation.
+
+For one physical quantity, let $x_{ik}$ be the truth on sightline $i$ at layer $k$ and $\tilde x_{ik}$ the median of its generated values. The point-estimate error is
+\begin{equation}
+ e=\left[\frac{1}{64N}\sum_{i=1}^{N}\sum_{k=0}^{63}
+                   (\tilde x_{ik}-x_{ik})^2\right]^{1/2}.
+ \label{eq:rmse}
+\end{equation}
+A median is robust to asymmetric one-dimensional tails. Taking medians separately by coordinate gives a central profile, although that vector need not be a typical joint realization. We also compute a draw RMSE by averaging squared residuals over 16 evenly spaced draws from the 256, then taking the square root. The two statistics answer different questions. For a scalar random prediction $X$ and fixed truth $t$,
+$\E[(X-t)^2]=(\E[X]-t)^2+\operatorname{Var}(X)$.
+Even a well-centred predictive distribution incurs draw error from its width. The identity refers to the mean; for an asymmetric distribution its first term may differ from squared median error.
+
+For a central probability level $p$ we use quantiles at $(1-p)/2$ and $(1+p)/2$. Width is the mean upper-minus-lower bound. Coverage is the fraction of layer values inside those bounds. The three-stage comparison uses raw decoder quantiles throughout. The first-round experiment also fitted a validation-based rescaling of quantile offsets from the median. In that earlier evaluation, calibrated 68\% coverage reached 69.02\% for density and 67.06\% for temperature. Applying those same factors to the 90\% intervals gave 88.59\% and 86.97\%. A multiplier fitted at one probability level cannot in general correct the shape of the tails. Here the common raw-interval rule makes the comparison independent of any fitted recalibration.
+
+\section{Held-out results}
+\subsection{Central estimates and individual posterior draws}
+\begin{table}[htbp]\centering
+\caption{Matched held-out errors. Median RMSE uses all 256 draws to estimate each median. Draw RMSE uses the 16 draws displayed in the histograms. Density is measured in dex and temperature in kelvin.}\label{tab:errors}
+\begin{tabular}{lrrrr}\toprule
+&\multicolumn{2}{c}{Log density}&\multicolumn{2}{c}{Temperature}\\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Checkpoint & Median & Draw & Median & Draw\\\midrule
+SLOS &0.32784&0.45454&0.24601&0.35752\\
+Round 1, local flow &0.31041&0.42954&0.22649&0.32716\\
+Round 2, whole-map adapter &0.30955&0.43001&0.22521&0.32553\\\bottomrule
+\end{tabular}
+\end{table}
+Going from SLOS to the first spatial model reduced median RMSE by 5.3\% for log density and 7.9\% for temperature (Table~\ref{tab:errors}). Draw RMSE also fell for both quantities. The whole-map adapter gave a smaller change: relative to round one, median RMSE fell by 0.28\% for density and 0.57\% for temperature. Density draw RMSE increased slightly even as its median improved. Whether that last change is useful depends on whether the scientific application uses a point reconstruction or draws from the distribution.
+
+Figure~\ref{fig:hist} shows the measurements underlying these averages. A vertical cut through a median panel groups predictions with similar true values; its vertical spread measures variation of the point errors within that truth range. In a draw panel the spread also includes variation among profiles generated for the same observation. Each median panel contains $2{,}048\cdot64=131{,}072$ values. Each draw panel contains sixteen times as many. Logarithmic count colours expose sparsely occupied regions. The count scale is common across models in a row, and equal horizontal and vertical scales give the diagonal its literal interpretation as exact agreement. The limits encompass every plotted value.
+\begin{figure}[p]\centering
+\includegraphics[width=\linewidth,height=.82\textheight,keepaspectratio]{histograms.png}
+\caption{Predicted versus true layer values. Columns follow the progression from SLOS through both fine-tuning rounds. For each physical quantity the median row shows point predictions and the draw row shows posterior dispersion. RMSE above a panel refers to the values in that panel.}\label{fig:hist}
+\end{figure}
+
+\subsection{Width and coverage}
+\begin{table}[htbp]\centering
+\caption{Raw marginal intervals on the matched panel. $W$ is mean width in dex or kelvin and $C$ is empirical coverage in percent.}\label{tab:coverage}
+\begin{tabular}{llrrrr}\toprule
+Quantity & Stage & $W_{68}$ & $C_{68}$ & $W_{90}$ & $C_{90}$\\\midrule
+Log density & SLOS &0.579&68.28&0.966&88.12\\
+& Round 1 &0.539&68.69&0.904&88.38\\
+& Round 2 &0.543&69.50&0.910&88.90\\
+Temperature & SLOS &0.445&77.35&0.760&93.20\\
+& Round 1 &0.396&75.54&0.674&92.90\\
+& Round 2 &0.397&76.50&0.675&93.12\\\bottomrule
+\end{tabular}
+\end{table}
+The largest change in width occurs in the first transition. Density intervals narrow while retaining approximately nominal central 68\% coverage (Table~\ref{tab:coverage}). At 90\%, density coverage remains below nominal in all three models. A single summary of dispersion would miss this difference between the centre and tails. For temperature the truth falls inside the central intervals more often than their nominal probabilities at both levels. The narrower intervals after round one therefore accompany better central predictions and persistent aggregate overcoverage. Averaging can conceal undercoverage in particular families or layers. These fractions describe individual coordinates and cannot establish simultaneous coverage of an entire profile.
+\begin{figure}[htbp]\centering
+\includegraphics[width=\linewidth]{summary.png}
+\caption{Pooled median error, interval width and empirical coverage. Light and dark interval bars denote the 68\% and 90\% intervals. Small changes between rounds are tabulated in Table~\ref{tab:coverage}.}
+\end{figure}
+
+\subsection{Where the errors occur in depth}
+Equation~\eqref{eq:rmse} weights layers equally and thus suppresses the depth structure of errors. In Fig.~\ref{fig:depth}, each point uses the same 2,048 sightlines at a fixed layer. For SLOS, density RMSE reaches 0.384 dex at layer 31 and falls to 0.233 dex at layer 61. After local fine-tuning the corresponding extrema are 0.365 and 0.202 dex at the same layers. Temperature RMSE for the final model ranges from 0.065 K at layer 63 to 0.277 K at layer 18. In particular, the far edge of this test set does not follow a simple monotonic loss of accuracy with distance from the observer.
+
+These curves measure error in physical units. A layer can be easier by this measure because the targets there vary less across the ensemble, because the observations constrain that layer more strongly, or both. Separating these explanations would require a depth-specific reference predictor or explicit normalization by the target variance. The present curves locate the largest residuals without identifying their physical cause.
+\begin{figure}[htbp]\centering
+\includegraphics[width=\linewidth]{depth.png}
+\caption{Median RMSE against depth. The shared vertical range within each quantity permits comparison of the shape and amplitude of the error curves. Layer 0 is nearest the observer.}\label{fig:depth}
+\end{figure}
+
+\subsection{Variation across simulation families}
+The first transition lowers RMSE in all 16 families for both quantities. In the second transition density improves in eight families and temperature in nine. To assess the scale of this variation, we resampled the 16 family identifiers with replacement 10,000 times (seed 721), preserving the pairing between models. For each replicate we averaged the family mean squared errors, took the square root for each checkpoint, and subtracted the earlier RMSE from the later one. Equal family weights reproduce the pooled metric because each family supplies the same number of sightlines and layers.
+
+The central 95\% of the bootstrap differences fell within the following intervals:
+\begin{center}
+\begin{tabular}{lcc}\toprule
+Transition & Density (dex) & Temperature (K)\\\midrule
+SLOS to local flow & $[-0.0211,-0.0136]$ & $[-0.0241,-0.0150]$\\
+Local flow to whole-map adapter & $[-0.00367,0.00218]$ & $[-0.00446,0.00214]$\\\bottomrule
+\end{tabular}
+\end{center}
+Both intervals for the final transition span zero. These descriptive paired bootstrap intervals measure variation across the sampled families, conditional on one map per family and on the fitted checkpoints. Variation across training seeds is outside their scope. The small pooled gain in the last round therefore has a different evidential status from the improvement that recurs in every family in the first transition.
+
+The matched local adapter supplies a further check. Its median errors are 0.30926 dex and 0.22511 K, slightly below the whole-map values of 0.30955 dex and 0.22521 K. On this panel a small local correction to the conditioner suffices to attain the final level of point accuracy. A distinct predictive advantage from access to the entire map remains unestablished.
+\begin{figure}[htbp]\centering
+\includegraphics[width=\linewidth]{families.png}
+\caption{Median RMSE within each held-out family. Family order repeats across the three model columns. Paired family differences retain the grouping of pixels that share a simulated environment.}
+\end{figure}
+
+\section{Reading a reconstructed cube}
+A line-of-sight error and a sky-plane error answer different scientific questions. A residual of the same magnitude at many isolated pixels can indicate noise, whereas residuals concentrated along a coherent feature can indicate displacement or smoothing. We therefore evaluated all 4,096 sightlines of map 504 (family 286), the map associated with the first stored test index. Selection by this fixed rule avoids choosing a particularly attractive reconstruction. It remains a single illustrative case.
+
+For each sky position we generated 256 joint depth profiles, extracted medians at every layer, and restored the original raster order. This procedure gives two $64\times64\times64$ median cubes. Figures~\ref{fig:density} and~\ref{fig:temperature} reproduce layers 28--31, near the interior where several of the depth RMSE curves reach large values. The companion atlases contain all 64 layers. One colour scale per physical quantity applies across depths and checkpoints. To read a row, first locate a feature in the simulated field, then follow its position, extent and contrast through the three reconstructions. Persistence of a feature through adjacent predicted layers can arise from either physical coherence or smoothing; its counterpart in the truth column helps distinguish the two.
+
+The images display central estimates. Even in the whole-map model neighbouring sightlines share deterministic context while their latent draws are generated separately. Estimating the probability that a filament extends coherently through several neighbouring pixels would require a model or diagnostic for joint variation across pixels. The present comparison establishes how the median field appears alongside the simulated field.
+\begin{figure}[p]\centering
+\includegraphics[page=8,width=\linewidth,height=.80\textheight,keepaspectratio]{cube_density.pdf}
+\caption{Interior layers of the log-density cube. Each row is one depth; columns show the simulated density followed by the three posterior medians. A common colour scale gives log dust density.}\label{fig:density}
+\end{figure}
+\begin{figure}[p]\centering
+\includegraphics[page=8,width=\linewidth,height=.80\textheight,keepaspectratio]{cube_temperature.pdf}
+\caption{Temperature in the same layers of map 504, expressed in kelvin. Reading the same sky positions as in Fig.~\ref{fig:density} preserves the physical correspondence between the two quantities.}\label{fig:temperature}
+\end{figure}
+\clearpage
+
+\section{Conclusions and experimental provenance}
+The central-spectrum model recovers depth-dependent information through relationships learned in the simulation ensemble. Its posterior retains appreciable dispersion. Adding local spectral contrast and continuing full-data training gives the largest observed reduction in median error and interval width. The consistency of this gain across families is stronger evidence for the trained local model than the pooled average alone. Attributing it independently to spectral context and additional optimization would require controlled retraining.
+
+The final round addresses a narrower hypothesis. Coarse whole-map information can be introduced inexpensively through a correction to the frozen flow. Its change in pooled median error is small relative to the variation of paired effects among families, and a matched local adapter attains comparable accuracy. For an application concerned with density extremes, the persistent 90\% undercoverage qualifies model choice based solely on median accuracy. For an application concerned with morphology, the distinction between a well-recovered median cube and a distribution over coherent three-dimensional structures is equally consequential.
+
+The following records identify the models and evaluation population underlying this chapter. Paths are relative to the repository root.
+\begin{itemize}
+\item SLOS weights and scalers are in \path{output/fff_polaris_slos_spectral01/model_fff_best.pt}. Spectral refinement is implemented in \path{train_spectral.py} and \path{refine_spectral.py}.
+\item The variable-aperture checkpoint \path{multiscale_center_variable_948.pt} resides in \path{output/fff_polaris_slos_multiscale01/}. The epoch-25 continuation is \path{output/fff_polaris_final_9x9/best.pt}. Its training history and evaluation indices are in \path{history.jsonl} and \path{evaluation_indices.npz} in the same directory. The full-pass protocol is implemented in \path{final_9x9.py}.
+\item Round two combines the epoch-25 flow with \path{output/fff_polaris_whole_picture/whole.pt}. Its local control uses \path{local.pt} in the same directory. The paired family scores are in \path{paired_test.csv}; the implementation is \path{whole_picture.py}.
+\item The figures and complete layer atlases are in \path{output/fff_polaris_whole_picture/three_stages/}. Map identity, layer ordering, posterior draw count and scoring units are specified above so the predictions can be compared on the same physical coordinates.
+\end{itemize}
+\begin{thebibliography}{9}
+\bibitem{polaris} S. Reissl, S. Wolf and R. Brauer (2016).
+Radiative transfer with POLARIS. I. Analysis of magnetic fields through synthetic dust continuum polarization measurements.
+\emph{Astronomy \& Astrophysics}, 593, A87.
+\url{https://doi.org/10.1051/0004-6361/201424930}.
+\bibitem{fff} F. Draxler, P. Sorrenson, L. Zimmermann, A. Rousselot and U. K\"othe (2024).
+Free-form flows: Make any architecture a normalizing flow.
+\emph{Proceedings of AISTATS}, 238, 2197--2205.
+\url{https://proceedings.mlr.press/v238/draxler24a.html}.
+\bibitem{energy} T. Gneiting and A. E. Raftery (2007).
+Strictly proper scoring rules, prediction, and estimation.
+\emph{Journal of the American Statistical Association}, 102, 359--378.
+\url{https://doi.org/10.1198/016214506000001437}.
+\end{thebibliography}
+\end{document}

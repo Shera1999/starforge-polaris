@@ -1,0 +1,70 @@
+% Inside the building blocks of the flow networks (as implemented in Diffusion_3D_new: denoiser.py,
+% spatial_denoiser.py, refine3d.py). TikZ, \input from fff.tex.
+\begin{tikzpicture}[font=\scriptsize,
+  op/.style={draw, rounded corners=1.5pt, fill=#1, align=center, text width=30mm, minimum height=5.5mm, inner sep=1pt},
+  op/.default=white,
+  io/.style={draw, fill=gray!8, align=center, text width=30mm, minimum height=5.5mm, inner sep=1pt, rounded corners=1pt},
+  zero/.style={draw, dashed, thick, rounded corners=1.5pt, fill=#1, align=center, text width=30mm, minimum height=5.5mm, inner sep=1pt},
+  side/.style={draw, fill=blue!5, align=center, text width=15mm, inner sep=1pt, rounded corners=1pt},
+  sum/.style={circle, draw, thick, inner sep=0.3pt, font=\small},
+  arr/.style={-{Latex[length=1.5mm]}, thick, black!55},
+  skip/.style={-{Latex[length=1.5mm]}, thick, black!40, rounded corners=2pt},
+  ttl/.style={font=\footnotesize\bfseries, align=center, text width=44mm},
+  node distance=2.8mm]
+
+  % =================== (a) FiLM residual block ===================
+  \node[ttl] at (0,9mm) {(a) residual block B$_i$\\ \normalfont\scriptsize (blue, all stages; $\times8$)};
+  \node[io] (a0) at (0,0) {$\mathbf{h}$: 1024 per sightline};
+  \node[op=blue!8, below=of a0] (a1) {LayerNorm};
+  \node[op=blue!8, below=of a1] (a2) {Linear 1024$\to$1024};
+  \node[op=blue!8, below=of a2] (a3) {SiLU};
+  \node[op=blue!15, below=of a3] (a4) {$\odot\,(1+\boldsymbol{\gamma}) + \boldsymbol{\beta}$};
+  \node[op=blue!8, below=of a4] (a5) {Linear 1024$\to$1024};
+  \node[sum, below=of a5] (a6) {$+$};
+  \node[io, below=of a6] (a7) {$\mathbf{h}'$};
+  \foreach \a/\b in {a0/a1, a1/a2, a2/a3, a3/a4, a4/a5, a5/a6, a6/a7} \draw[arr] (\a) -- (\b);
+  \draw[skip] (a0.west) -- ++(-3mm,0) |- (a6.west);
+  \node[side, right=3mm of a4] (ac) {$(\boldsymbol{\gamma},\boldsymbol{\beta})$\\ $=W\,\mathbf{c}_\mathrm{emb}$};
+  \draw[arr, blue!55!black] (ac) -- (a4);
+
+  % =================== (b) 2D spatial layer ===================
+  \node[ttl] at (56mm,9mm) {(b) 2D spatial layer\\ \normalfont\scriptsize (orange; after B2, B4, B6)};
+  \node[io] (b0) at (56mm,0) {$\mathbf{h}$: 1024 per sightline};
+  \node[op=orange!10, below=of b0] (b1) {LayerNorm, Linear\\ 1024$\to$128, SiLU};
+  \node[op=gray!5, below=of b1] (b2) {arrange as a map\\ $128\times H\times W$};
+  \node[op=orange!15, below=of b2] (b3) {Conv2d $3\times3$, dilation $d$\\ SiLU};
+  \node[op=orange!15, below=of b3] (b4) {Conv2d $3\times3$, dilation $d$\\ SiLU};
+  \node[zero=orange!10, below=of b4] (b5) {back to sightlines,\\ Linear 128$\to$1024 (zero)};
+  \node[sum, below=of b5] (b6) {$+$};
+  \node[io, below=of b6] (b7) {$\mathbf{h}'$};
+  \foreach \a/\b in {b0/b1, b1/b2, b2/b3, b3/b4, b4/b5, b5/b6, b6/b7} \draw[arr] (\a) -- (\b);
+  \draw[skip] (b0.west) -- ++(-3mm,0) |- (b6.west);
+  \node[side, right=3mm of b3, fill=white, draw=none, text width=14mm] {$d=1,2,4$:\\ reach $\pm14$\\ pixels in total};
+
+  % =================== (c) whole-map context ===================
+  \node[ttl] at (112mm,9mm) {(c) whole-map context\\ \normalfont\scriptsize (orange; after B6)};
+  \node[io] (c0) at (112mm,0) {$\mathbf{h}$: 1024 per sightline};
+  \node[op=orange!10, below=of c0] (c1) {LayerNorm, Linear\\ 1024$\to$128, SiLU};
+  \node[op=orange!15, below=of c1] (c2) {mean over all\\ sightlines of the map};
+  \node[op=orange!10, below=of c2] (c3) {Linear 128$\to$128, SiLU};
+  \node[zero=orange!10, below=of c3] (c4) {Linear 128$\to$1024 (zero)};
+  \node[op=gray!5, below=of c4] (c5) {same vector for\\ every sightline};
+  \node[sum, below=of c5] (c6) {$+$};
+  \node[io, below=of c6] (c7) {$\mathbf{h}'$};
+  \foreach \a/\b in {c0/c1, c1/c2, c2/c3, c3/c4, c4/c5, c5/c6, c6/c7} \draw[arr] (\a) -- (\b);
+  \draw[skip] (c0.west) -- ++(-3mm,0) |- (c6.west);
+
+  % =================== (d) 3D depth block ===================
+  \node[ttl] at (168mm,9mm) {(d) 3D depth block\\ \normalfont\scriptsize (violet; end of the decoder)};
+  \node[io] (d0) at (168mm,0) {decoder output, all\\ sightlines of the patch};
+  \node[op=gray!5, below=of d0] (d1) {arrange as a cube\\ $n_q\times64\times H\times W$};
+  \node[op=violet!10, below=of d1] (d2) {per voxel: $n_q$ values $+$ 16-dim\\ embedding of $[\tilde{\mathbf{y}},\boldsymbol{\mu}]$ $+$ 9-dim\\ depth code};
+  \node[op=violet!15, below=of d2] (d3) {Conv3d $3^3\to32$ ch.};
+  \node[op=violet!20, below=of d3] (d4) {$4\times$ residual 3D block\\ (GN, SiLU, Conv3d $3^3$)$\times2$\\ dilation 1, 2, 4, 8};
+  \node[zero=violet!10, below=of d4] (d5) {GN, SiLU, Conv3d $3^3$\\ $\to n_q$ (zero)};
+  \node[sum, below=of d5] (d6) {$+$};
+  \node[io, below=of d6] (d7) {sample $\mathbf{r}$ ($n_q\times64$\\ per sightline)};
+  \foreach \a/\b in {d0/d1, d1/d2, d2/d3, d3/d4, d4/d5, d5/d6, d6/d7} \draw[arr] (\a) -- (\b);
+  \draw[skip] (d1.west) -- ++(-3mm,0) |- (d6.west);
+  \node[side, right=3mm of d4, fill=white, draw=none, text width=14mm] {reach $\pm30$\\ voxels along\\ every axis};
+\end{tikzpicture}
